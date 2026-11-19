@@ -59,8 +59,8 @@ struct SettingsView: View {
                 }
                 Toggle(isOn: $compact) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Compact — cat and small percentages")
-                        Text("The cat mark tinted by your worst window plus each provider's % left in small type — the minimal readout.")
+                        Text("Compact — just the cat")
+                        Text("A single glass cat mark that blends into the menu bar — no text, no tint. Click it for the full readout.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

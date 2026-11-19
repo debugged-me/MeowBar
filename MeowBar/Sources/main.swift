@@ -461,38 +461,10 @@ final class UsageStore: ObservableObject {
     var menuTitle: NSAttributedString {
         let ud = UserDefaults.standard
 
-        // Compact mode: the cat mark tinted by the worst window, then
-        // each provider's % left in small type — the minimal readout.
+        // Compact mode: no text at all — the status item shows only the
+        // glass cat (menuImage). The readout stays one click away.
         if ud.bool(forKey: "meowbar.compact") {
-            let worst = [claude, codex, devin].compactMap(\.worstUsed).max()
-            let catColor: NSColor = worst == nil ? .secondaryLabelColor
-                : worst! >= 90 ? .systemRed : worst! >= 75 ? .systemOrange : .labelColor
-            let s = NSMutableAttributedString()
-            let att = NSTextAttachment()
-            att.image = CatGlyph.tintedImage(
-                CatGlyph.image(size: 15), catColor,
-                key: "compact-\(catColor.description)")
-            att.bounds = CGRect(x: 0, y: -3.4, width: 15, height: 13.8)
-            s.append(NSAttributedString(attachment: att))
-            s.append(NSAttributedString(string: "  "))
-            let small = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-            let faint = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-            for (i, u) in [claude, codex, devin].filter(shownInMenuBar).enumerated() {
-                if i > 0 {
-                    s.append(NSAttributedString(string: " | ", attributes: [
-                        .foregroundColor: NSColor.tertiaryLabelColor, .font: faint]))
-                }
-                let sev = u.worstUsed
-                let stale = u.isStale && Date().timeIntervalSince(u.fetchedAt) >= 60
-                let c: NSColor = stale ? .secondaryLabelColor
-                    : sev == nil ? .secondaryLabelColor
-                    : sev! >= 90 ? .systemRed : sev! >= 75 ? .systemOrange : .labelColor
-                s.append(NSAttributedString(
-                    string: u.displayLeft.map { (stale ? "~" : "") + String(format: "%.0f%%", $0) }
-                        ?? (u.noteAccent == "unlimited" ? "∞" : "–"),
-                    attributes: [.foregroundColor: c, .font: small]))
-            }
-            return s
+            return NSAttributedString()
         }
 
         // Always keep the usage metric visible. Transient state is appended,
@@ -610,6 +582,13 @@ final class UsageStore: ObservableObject {
         return t
     }
 
+    // Compact mode swaps the title for a single icon: the line-art cat as
+    // a template image, so the status item draws it in the bar's own ink.
+    var menuImage: NSImage? {
+        UserDefaults.standard.bool(forKey: "meowbar.compact")
+            ? CatGlyph.menuBarIcon(size: 16) : nil
+    }
+
     var menuToolTip: String {
         func line(_ u: ProviderUsage) -> String {
             func lbl(_ w: UsageWindow?) -> String? {
@@ -667,6 +646,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // transaction outlasts the visible zoom-out by ~0.4s (see togglePopover).
     private var popoverClosing = false
     private var reopenAfterClose = false
+    // Screen point of the press that started the in-flight close, when a
+    // monitor fired it. A stale anchor frame can misread an on-anchor press
+    // as "outside"; that click's release then lands on the button as a
+    // "toggle" — same spot means same click, not a new "open".
+    private var closeDownPoint: NSPoint?
     // The view the popover's arrow points at: the status button, or the
     // island capsule in "middle" mode.
     private weak var popoverAnchor: NSView?
@@ -710,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onUpdate = { [weak self] in
             guard let self else { return }
             let title = self.store.menuTitle
+            self.statusItem.button?.image = self.store.menuImage
             self.statusItem.button?.attributedTitle = title
             self.statusItem.button?.toolTip = self.store.menuToolTip
             self.statusItem.button?.setAccessibilityLabel("MeowBar. " + self.store.menuToolTip)
@@ -720,6 +705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onFrame = { [weak self] in
             guard let self else { return }
             let title = self.store.menuTitle
+            self.statusItem.button?.image = self.store.menuImage
             self.statusItem.button?.attributedTitle = title
             self.layoutIsland(title: title)
         }
@@ -784,28 +770,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // any outside click while the popover is up. Recent macOS also routes
         // clicks on our own status item through here; those belong to
         // togglePopover, or one click would close and toggle at once.
-        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return }
-            let p = NSEvent.mouseLocation
-            if self.statusItem.button?.window?.frame.contains(p) == true
-                || (self.islandPanel?.isVisible == true && self.islandPanel?.frame.contains(p) == true) {
+            // Status-item presses come through this global monitor on recent
+            // macOS; the event still knows its window — reliable even
+            // mid-resize, unlike the frame check. (nil === nil is true, so
+            // unwrap first: outside clicks carry no window.)
+            if let w = event.window,
+               w === self.statusItem.button?.window || w === self.islandPanel {
                 return
             }
+            let p = NSEvent.mouseLocation
+            if self.pointHitsAnchor(p) { return }
             if self.clearOrphanedPopover() { return }
-            self.closePopover()
+            self.closeForPress(at: p)
         }
         // Global monitors don't see clicks delivered to our own Settings or
         // About windows. With application-defined popover behavior, close on
         // those local clicks too while leaving the popover and its menus alone.
         NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
-            if event.window === self.popoverWindow
-                || event.window === self.statusItem.button?.window
-                || event.window === self.islandPanel
-                || event.window?.level == .popUpMenu {
+            if let w = event.window,
+               (w === self.popoverWindow
+                || w === self.statusItem.button?.window
+                || w === self.islandPanel
+                || w.level == .popUpMenu) {
                 return event
             }
-            self.closePopover()
+            self.closeForPress(at: NSEvent.mouseLocation)
             return event
         }
         // A popover left open across sleep, screen lock or a display change
@@ -1104,9 +1096,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    // Is a screen point on the live anchor? Tests the button's own bounds in
+    // screen space — what a release there actually hits — rather than the
+    // window frame, which trails a beat behind every title resize.
+    private func pointHitsAnchor(_ p: NSPoint) -> Bool {
+        if let b = statusItem.button, let w = b.window,
+           w.convertToScreen(b.convert(b.bounds, to: nil)).contains(p) {
+            return true
+        }
+        return islandPanel?.isVisible == true && islandPanel?.frame.contains(p) == true
+    }
+
+    // A mouse press closed us: remember where, so a release landing on the
+    // anchor at the same spot — the same click — can't count as a reopen.
+    private func closeForPress(at p: NSPoint) {
+        closePopover()
+        if popoverClosing { closeDownPoint = p }
+    }
+
     // Immediate close (no animation) for sleep, lock and display changes.
     private func dismissPopover() {
         reopenAfterClose = false
+        closeDownPoint = nil
         if popover.isShown { closePopover(animated: false) }
         clearOrphanedPopover()
         store.popoverShown = false
@@ -1164,6 +1175,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if clearOrphanedPopover() { return }
         if popover.isShown {
             if popoverClosing {
+                // The release half of the press that began this close lands
+                // here too — same click, not a new "open".
+                let m = NSEvent.mouseLocation
+                if let p = closeDownPoint,
+                   abs(m.x - p.x) <= 10, abs(m.y - p.y) <= 10 {
+                    closeDownPoint = nil
+                    return
+                }
                 // The zoom-out is over in ~0.1s, but AppKit keeps isShown
                 // true until didClose ~0.5s later and won't show before then.
                 // A click in that gap means "open": do it once the close lands.
@@ -1205,6 +1224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // for sleep, lock and display changes.
     private func closePopover(animated: Bool = true) {
         guard popover.isShown else { return }
+        closeDownPoint = nil
         if animated {
             guard !popoverClosing else { return }
             popoverClosing = true
@@ -1303,14 +1323,16 @@ private final class IslandView: NSView {
     }
 
     // Cat mark at the island's leading edge, tinted like the text.
+    // Compact uses the same glass outline as the status item.
     func showCat(_ show: Bool) {
         if show && catView == nil {
-            let img = CatGlyph.image(size: 15)
-            let iv = NSImageView(image: img)
+            let iv = NSImageView()
             iv.contentTintColor = .secondaryLabelColor
             body.addSubview(iv)
             catView = iv
         }
+        catView?.image = UserDefaults.standard.bool(forKey: "meowbar.compact")
+            ? CatGlyph.menuBarIcon(size: 15) : CatGlyph.image(size: 15)
         catView?.isHidden = !show
     }
 
@@ -1398,6 +1420,7 @@ extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         store.popoverShown = false
         popoverClosing = false
+        closeDownPoint = nil
         if let p = islandPanel, p.isVisible, !p.frame.contains(NSEvent.mouseLocation) {
             setIslandExpanded(false)
         }
