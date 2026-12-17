@@ -11,13 +11,13 @@ struct UsageWindow: Codable, Equatable {
 
 // What the user can do about an error state — rendered as a button under it.
 enum ProviderAction: Equatable {
-    case renewClaude            // launch `claude` briefly so it self-renews
+    case installStatusline      // install/repair the Claude statusline bridge
     case runInTerminal(String)  // e.g. "codex login"
     case openApp(String)        // e.g. "Devin" in /Applications
 
     var title: String {
         switch self {
-        case .renewClaude: return "Renew sign-in"
+        case .installStatusline: return "Enable Always fresh"
         case .runInTerminal(let cmd): return "Run `\(cmd)` in Terminal"
         case .openApp(let app): return "Open \(app)"
         }
@@ -44,6 +44,10 @@ struct ProviderUsage: Codable {
     // Showing a fallback copy (rate-limited, transient failure, or last run's
     // cache) rather than a fresh answer.
     var isStale = false
+    // Runtime-only estimate after the opt-in Claude session-clock prompt. It
+    // is deliberately outside CodingKeys and never replaces provider-reported
+    // usage; the popover labels it as an estimate.
+    var estimatedSessionReset: Date? = nil
     var hasData: Bool { session != nil || weekly != nil || !(extras ?? []).isEmpty }
     var isVisible: Bool { hasData || note != nil || noteAccent != nil }
 
@@ -58,47 +62,73 @@ extension ProviderUsage {
         [session, weekly].compactMap { $0 } + (extras ?? []).map(\.window)
     }
 
-    var worstUsed: Double? {
-        allWindows.map(\.usedPercent).max()
+    func worstUsed(at now: Date) -> Double? {
+        allWindows.filter { !$0.isUnknown(now: now) }.map(\.usedPercent).max()
     }
 
-    // The window pinning you down: the worst one at ≥90%. A maxed Sonnet cap
-    // blocks you just as hard as a maxed session.
-    private var blocker: UsageWindow? {
-        allWindows.filter { $0.usedPercent >= 90 }.max { $0.usedPercent < $1.usedPercent }
+    var worstUsed: Double? { worstUsed(at: Date()) }
+
+    // The window pinning you down. Near the cap (≥90%) the highest use is the
+    // useful warning; once a window is actually exhausted (≥100%), the latest
+    // reset is the real blocker — a shorter session reset must not imply access
+    // returns while the weekly/model cap is still maxed. Expired windows are
+    // unknown, so they cannot be evidence of a current block.
+    func blocker(at now: Date) -> UsageWindow? {
+        let blocking = allWindows.filter { !$0.isUnknown(now: now) && $0.usedPercent >= 90 }
+        let exhausted = blocking.filter { $0.usedPercent >= 100 }
+        if !exhausted.isEmpty {
+            func resetKey(_ w: UsageWindow) -> TimeInterval {
+                w.resetsAt?.timeIntervalSince(now) ?? .greatestFiniteMagnitude
+            }
+            return exhausted.max { resetKey($0) < resetKey($1) }
+        }
+        return blocking.max { $0.usedPercent < $1.usedPercent }
     }
+
+    var blocker: UsageWindow? { blocker(at: Date()) }
 
     // Menu-bar number: the blocker's % left when something is ≥90% used;
     // otherwise the session % left.
-    var displayLeft: Double? {
-        if let b = blocker { return 100 - b.usedPercent }
-        return (session ?? weekly).map { 100 - $0.usedPercent }
+    func displayLeft(at now: Date) -> Double? {
+        if let b = blocker(at: now) { return 100 - b.usedPercent }
+        guard let w = session ?? weekly, !w.isUnknown(now: now) else { return nil }
+        return 100 - w.usedPercent
     }
+
+    var displayLeft: Double? { displayLeft(at: Date()) }
 
     // The window the bar is displaying — same rule as displayLeft.
-    var displayReset: Date? {
-        if let b = blocker { return b.resetsAt }
-        return session?.resetsAt ?? weekly?.resetsAt
+    func displayReset(at now: Date) -> Date? {
+        if let b = blocker(at: now) { return b.resetsAt }
+        guard let w = session ?? weekly, !w.isUnknown(now: now) else { return nil }
+        return w.resetsAt
     }
 
+    var displayReset: Date? { displayReset(at: Date()) }
+
     // Same window selection, for the "time to empty" display mode.
-    var displayTimeToEmpty: TimeInterval? {
-        if let b = blocker { return b.timeToEmpty() }
-        return (session ?? weekly)?.timeToEmpty()
+    func displayTimeToEmpty(at now: Date) -> TimeInterval? {
+        if let b = blocker(at: now) { return b.timeToEmpty(now: now) }
+        return (session ?? weekly)?.timeToEmpty(now: now)
     }
+
+    var displayTimeToEmpty: TimeInterval? { displayTimeToEmpty(at: Date()) }
 
     // One-line summary for copying, e.g. "Claude: session 31% left · weekly
     // 85% left · resets in 2h 5m". Falls back to the plan note or the error.
     func shareLine(now: Date = Date()) -> String {
         var parts: [String] = []
-        if let s = session {
+        if let s = session, !s.isUnknown(now: now) {
             parts.append("\(name == "Devin" ? "daily" : "session") \(Int(max(0, 100 - s.usedPercent)))% left")
         }
-        if let w = weekly {
+        if let w = weekly, !w.isUnknown(now: now) {
             parts.append("weekly \(Int(max(0, 100 - w.usedPercent)))% left")
         }
-        for e in extras ?? [] {
+        for e in extras ?? [] where !e.window.isUnknown(now: now) {
             parts.append("\(e.label.lowercased()) \(Int(max(0, 100 - e.window.usedPercent)))% left")
+        }
+        if parts.isEmpty, hasData {
+            return "\(name): quota unknown — refresh pending"
         }
         if parts.isEmpty {
             if let noteAccent { return "\(name): \([note, noteAccent].compactMap { $0 }.joined(separator: " "))" }
@@ -136,26 +166,21 @@ extension ProviderUsage {
 }
 
 extension UsageWindow {
-    // A window whose reset has passed no longer describes reality. 5h windows
-    // go idle (the next one opens on the next message); daily and weekly ones
-    // are anchored, so they roll forward to their next reset.
-    func normalized(now: Date = Date()) -> UsageWindow {
-        guard let reset = resetsAt, reset <= now else { return self }
-        var w = self
-        w.usedPercent = 0
-        if let win = windowSeconds, win >= 86400 {
-            var next = reset
-            while next <= now { next += win }
-            w.resetsAt = next
-        } else {
-            w.resetsAt = nil
-        }
-        return w
+    // True once the reported reset instant has passed. The old percentage no
+    // longer describes reality: the window may have reset, but it may also be
+    // unchanged because the user has not started a new one. Only the provider
+    // can tell those apart, so expired data is unknown — never silently zero.
+    func isUnknown(now: Date = Date()) -> Bool {
+        resetsAt.map { $0 <= now } ?? false
     }
+
+    // Kept as the cache/snapshot normalization hook. Reset arithmetic is not
+    // guessed here; expiry is exposed through isUnknown instead.
+    func normalized(now: Date = Date()) -> UsageWindow { self }
 
     // Fraction of the window already elapsed — where an even burn would be.
     func elapsedFraction(now: Date = Date()) -> Double? {
-        guard let win = windowSeconds, win > 0, let reset = resetsAt else { return nil }
+        guard !isUnknown(now: now), let win = windowSeconds, win > 0, let reset = resetsAt else { return nil }
         return min(1, max(0, (win - reset.timeIntervalSince(now)) / win))
     }
 
@@ -177,7 +202,7 @@ extension UsageWindow {
     // there's no signal yet or the pace won't max it out before reset. Same
     // gates as the pace verdict, so the number never appears without one.
     func timeToEmpty(now: Date = Date()) -> TimeInterval? {
-        guard let win = windowSeconds, let reset = resetsAt,
+        guard !isUnknown(now: now), let win = windowSeconds, let reset = resetsAt,
               usedPercent > 0, usedPercent < 100 else { return nil }
         let remaining = reset.timeIntervalSince(now)
         let elapsed = win - remaining
@@ -189,7 +214,7 @@ extension UsageWindow {
     }
 
     private func pace(now: Date) -> (verdict: String, severity: PaceSeverity) {
-        guard let win = windowSeconds, let reset = resetsAt else { return ("", .none) }
+        guard !isUnknown(now: now), let win = windowSeconds, let reset = resetsAt else { return ("", .none) }
         if usedPercent >= 100 { return ("maxed", .bad) }
         let remaining = reset.timeIntervalSince(now)
         let elapsed = win - remaining

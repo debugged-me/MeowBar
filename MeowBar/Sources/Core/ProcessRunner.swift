@@ -10,7 +10,7 @@ import Foundation
 // filled GCD's pool within hours and every later command — Keychain reads
 // included — timed out.
 enum ProcessRunner {
-    static func run(_ p: Process, timeout: TimeInterval,
+    static func run(_ p: Process, timeout: TimeInterval, input: Data? = nil,
                     onLaunch: ((Int32) -> Void)? = nil) -> (status: Int32, output: Data) {
         let pipe = Pipe(), lock = NSLock(), reader = pipe.fileHandleForReading
         let exited = DispatchSemaphore(value: 0), eof = DispatchSemaphore(value: 0)
@@ -27,8 +27,41 @@ enum ProcessRunner {
             try? reader.close()
         }
         p.standardOutput = pipe
-        if p.standardError == nil { p.standardError = FileHandle.nullDevice }
-        if p.standardInput == nil { p.standardInput = FileHandle.nullDevice }
+        // Foundation defaults stderr to inherited fd 2 rather than nil. Treat
+        // that as unspecified: child diagnostics must never leak into the GUI
+        // app's stderr (they can echo provider-controlled text), while a real
+        // caller-installed pipe/handle is preserved.
+        let inheritedStderr = (p.standardError as? FileHandle)?.fileDescriptor == STDERR_FILENO
+        if p.standardError == nil || inheritedStderr { p.standardError = FileHandle.nullDevice }
+        let inputWriter: FileHandle?
+        let inputPipe: Pipe?
+        if let input {
+            // An explicit input payload overrides stdin. Foundation's default
+            // is the inherited fd 0 (not nil), so branching on nil here used
+            // to silently drop every payload.
+            let pipe = Pipe()
+            inputPipe = pipe
+            p.standardInput = pipe
+            inputWriter = pipe.fileHandleForWriting
+            // Writing concurrently is essential: a chained command can produce
+            // output before it has consumed all of stdin, and filling either
+            // pipe must not deadlock the pair.
+            DispatchQueue.global(qos: .utility).async {
+                try? inputWriter?.write(contentsOf: input)
+                try? inputWriter?.close()
+            }
+        } else {
+            inputPipe = nil
+            inputWriter = nil
+            // Likewise, inherited fd 0 is a default rather than an explicit
+            // caller choice. Do not let child processes consume the GUI app's
+            // stdin; preserve any custom pipe/handle a caller installed.
+            let inheritedStdin = (p.standardInput as? FileHandle)?.fileDescriptor == STDIN_FILENO
+            if p.standardInput == nil || inheritedStdin { p.standardInput = FileHandle.nullDevice }
+        }
+        // Keep the Pipe object itself alive until the child is reaped; its
+        // read end must survive long enough to be inherited at launch.
+        defer { _ = inputPipe }
         p.terminationHandler = { _ in exited.signal() }
         // Drained as it arrives: a >64KB write would otherwise fill the pipe
         // and the child would never exit.
@@ -49,9 +82,14 @@ enum ProcessRunner {
         if exited.wait(timeout: .now() + timeout) == .success {
             status = p.terminationStatus
         } else {
-            // A stuck child (e.g. an unanswered Keychain prompt) must not hang a caller.
+            // A stuck child (e.g. a wedged CLI) must not hang a caller.
             p.terminate()
-            if exited.wait(timeout: .now() + 2) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                // Reap the corpse as well as stopping it; otherwise repeated
+                // timeouts accumulate zombie children.
+                _ = exited.wait(timeout: .now() + 1)
+            }
         }
         // EOF follows exit immediately unless a grandchild still holds the
         // pipe — then take what arrived rather than wait on it.

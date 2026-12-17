@@ -52,6 +52,7 @@
     <li><button id="copybtn">Copy widget script</button> <span id="copied"></span></li>
     <li>In Scriptable: <code>+</code> → long-press the empty editor → Paste → name it <code>MeowBar</code></li>
     <li>Hold your lock screen → Customize → add widget → Scriptable → choose <code>MeowBar</code></li>
+    <li><b>Privacy:</b> this page uses unencrypted local HTTP. Anyone who can reach your Mac on the network may see quota percentages — use a trusted network or Tailscale.</li>
   </ol>
   <div class="fallback">Button not working? Tap in the box → Select All → Copy:
     <textarea id="scriptbox" readonly></textarea>
@@ -60,7 +61,11 @@
 
 <script>
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const left = w => w ? Math.max(0, 100 - Math.round(w.usedPercent)) : null;
+const left = w => {
+  if (!w) return null;
+  if (w.resetsAt && w.resetsAt <= Date.now() / 1000) return null; // expired = unknown, not zero
+  return Math.max(0, 100 - Math.round(w.usedPercent));
+};
 const fmtReset = ts => {
   const d = ts - Date.now() / 1000;
   if (d <= 0) return "resetting…";
@@ -69,6 +74,9 @@ const fmtReset = ts => {
 };
 function winRow(label, w) {
   if (!w) return "";
+  if (w.resetsAt && w.resetsAt <= Date.now() / 1000) {
+    return `<div class="wlabel"><span>${label}</span><span>unknown · reset passed</span></div>`;
+  }
   const p = left(w), low = p <= 10;
   return `<div class="wlabel"><span>${label}</span><span>${low ? "resets in " : ""}${fmtReset(w.resetsAt)}</span></div>
     <div class="bar"><div class="fill${low ? " low" : ""}" style="width:${p}%"></div></div>`;
@@ -101,8 +109,11 @@ setInterval(tick, 30000);
 // iOS-safe copy (clipboard API needs HTTPS; this works over http://)
 let scriptText = "";
 fetch("meowbar-widget.js?t=" + Date.now()).then(r => r.text()).then(t => {
-  scriptText = t;
-  document.getElementById("scriptbox").value = t;
+  // Serve a personalized copy: the placeholder becomes the exact Mac/host the
+  // user opened this page from, including a Tailscale name when applicable.
+  scriptText = t.replace("http://YOUR-MAC.local/MeowBar/mobile/usage.json",
+                         new URL("usage.json", window.location.href).href);
+  document.getElementById("scriptbox").value = scriptText;
 });
 document.getElementById("copybtn").onclick = () => {
   const msg = document.getElementById("copied");

@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest an improvement that fits the local-first menu-bar scope
+title: "idea: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Include privacy, credential and local-data implications.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This does not require analytics, accounts, cloud sync or new credentials
+        - label: This preserves the compact native menu-bar experience

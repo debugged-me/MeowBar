@@ -22,6 +22,7 @@ final class UsageStore: ObservableObject {
     @Published var liveTick = Date()
     @Published var clockStarting = false
     @Published var update: UpdateInfo?
+    @Published var updateDownloading = false
     // Set briefly when a window resets (usage drops tens of points at once);
     // the cat celebrates while it's in the future.
     @Published var celebrateUntil: Date?
@@ -35,6 +36,7 @@ final class UsageStore: ObservableObject {
     private var timer: Timer?
     private var activityTimer: Timer?
     private var updateTimer: Timer?
+    private var lastRefreshAttempt: Date?
     private var lastClockAttempt: Date?
     private var activityCheckInFlight = false
     // Transient menu-bar alerts: armed on state edges (task finished, limit
@@ -57,6 +59,7 @@ final class UsageStore: ObservableObject {
 
     func start() {
         if injectDemo() { return }
+        StatuslineBridge.secureLocalFiles()
         loadCache()
         refresh()
         sampleActivity()
@@ -98,6 +101,33 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    // In-app update downloads are byte-count and SHA-256 verified before the
+    // DMG is ever opened. Failure is explicit; there is no silent browser
+    // fallback that would bypass verification.
+    func downloadUpdate() {
+        guard let info = update, !updateDownloading else { return }
+        updateDownloading = true
+        Task {
+            do {
+                let dmg = try await UpdateCheck.downloadVerified(info)
+                await MainActor.run {
+                    self.updateDownloading = false
+                    NSWorkspace.shared.open(dmg)
+                }
+            } catch {
+                await MainActor.run {
+                    self.updateDownloading = false
+                    let alert = NSAlert()
+                    alert.messageText = "Couldn't download MeowBar \(info.version)"
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
     // Sample data for screenshots/demos — only active when launched with
     // MEOWBAR_DEMO=normal or MEOWBAR_DEMO=alerts in the environment.
     private func injectDemo() -> Bool {
@@ -125,10 +155,26 @@ final class UsageStore: ObservableObject {
             history[name] = samples
         }
         if mode == "alerts" {
-            claude.session = win(96, 0.8 * 3600, 18000)
+            // Headroom in the short window must not hide a maxed longer one:
+            // this is the blocker hierarchy case screenshots need to cover.
+            claude.session = win(14, 0.8 * 3600, 18000)
             claude.weekly = win(100, 3.7 * 86400, 604800)
             codexRunning = true
             arm("Claude", "limit reached", now: now)
+        }
+        if mode == "states" {
+            claude.session = win(74, -600, 18000)       // expired: unknown, not zero
+            claude.weekly = win(38, -3600, 604800)
+            claude.error = "Always fresh is on but nothing has pushed yet"
+            codex.session = win(61, 2.4 * 3600, 18000)
+            codex.weekly = win(33, 4.8 * 86400, 604800)
+            codex.fetchedAt = now.addingTimeInterval(-1800)
+            codex.isStale = true
+            codex.error = "Codex is backing off after repeated failures"
+            devin.note = nil
+            devin.noteAccent = nil
+            devin.error = "Devin CLI isn't signed in — sign in with `devin auth login`"
+            devin.action = .runInTerminal("devin auth login")
         }
         taskSpans = [
             TaskSpan(provider: "Claude", start: now - 5400, end: now - 3300),
@@ -142,29 +188,30 @@ final class UsageStore: ObservableObject {
     }
 
     // Usage only moves while an agent works. Idle (nothing running, popover
-    // closed) → every 2 min instead of every 30s: a quarter of the API calls
-    // and `codex app-server` launches, and fewer Anthropic 429s.
+    // closed) → every 2 min instead of every 30s: a quarter of the Devin
+    // requests and `codex app-server` launches.
     private func refreshIfDue() {
         let busy = popoverShown || claudeRunning || codexRunning || devinRunning
-        if !busy, let last = lastUpdated, Date().timeIntervalSince(last) < 115 { return }
+        if !busy, let last = lastRefreshAttempt, Date().timeIntervalSince(last) < 115 { return }
         refresh()
     }
 
-    // One refresh at a time. A slow round (Keychain prompt, CLI timeouts,
+    // One refresh at a time. A slow round (CLI probes, network timeouts,
     // offline) can outlast the 30s timer; without this they'd pile up.
     private var refreshInFlight = false
 
-    func refresh() {
+    func refresh(userInitiated: Bool = false) {
         if demoActive || refreshInFlight { return }
         refreshInFlight = true
         Task {
-            async let c = UsageService.fetchClaude()
-            async let x = UsageService.fetchCodex()
-            async let d = UsageService.fetchDevin()
+            async let c = UsageService.fetchClaude(force: userInitiated)
+            async let x = UsageService.fetchCodex(force: userInitiated)
+            async let d = UsageService.fetchDevin(force: userInitiated)
             let (cl, co, dv) = await (c, x, d)
             await MainActor.run {
                 self.refreshInFlight = false
                 let now = Date()
+                self.lastRefreshAttempt = now
                 let olds = ["Claude": self.claude, "Codex": self.codex, "Devin": self.devin]
                 self.claude = self.withClock(ProviderUsage.merge(cl, over: self.claude, now: now), now: now)
                 self.codex = ProviderUsage.merge(co, over: self.codex, now: now)
@@ -179,7 +226,14 @@ final class UsageStore: ObservableObject {
                         CatSound.play(.mew)
                     }
                 }
-                self.lastUpdated = now
+                // Footer freshness means the last successful provider sync, not
+                // merely the last failed attempt. Unlimited plans count as a
+                // successful answer even though they have no quota windows.
+                if [self.claude, self.codex, self.devin].contains(where: {
+                    ($0.allWindows.contains { !$0.isUnknown(now: now) } || $0.noteAccent != nil) && !$0.isStale
+                }) {
+                    self.lastUpdated = now
+                }
                 for u in [self.claude, self.codex, self.devin] {
                     let pct = u.displayLeft, worst = u.worstUsed
                     let prevW = self.prevWorst[u.name] ?? -1
@@ -213,7 +267,14 @@ final class UsageStore: ObservableObject {
         if !visible.isEmpty { AppFiles.save(visible, to: AppFiles.usageCache) }
         var changed = false
         for u in visible where u.hasData && !u.isStale {
-            let sample = UsageSample(t: now, session: u.session?.usedPercent, weekly: u.weekly?.usedPercent)
+            // Unknown (post-reset) windows are gaps in the series, not zeros.
+            // Recording the old percentage would invent a flat line and erase
+            // the reset from burn calculations; recording zero would invent a
+            // reset before the provider has reported one.
+            let session = u.session.flatMap { $0.isUnknown(now: now) ? nil : $0.usedPercent }
+            let weekly = u.weekly.flatMap { $0.isUnknown(now: now) ? nil : $0.usedPercent }
+            guard session != nil || weekly != nil else { continue }
+            let sample = UsageSample(t: now, session: session, weekly: weekly)
             if UsageHistory.append(sample, to: &history[u.name, default: []]) { changed = true }
         }
         if changed { AppFiles.save(history, to: AppFiles.history) }
@@ -246,14 +307,20 @@ final class UsageStore: ObservableObject {
 
     private var autoClockEnabled: Bool {
         let d = UserDefaults.standard
-        return d.object(forKey: "meowbar.autoClock") == nil || d.bool(forKey: "meowbar.autoClock")
+        return d.bool(forKey: "meowbar.autoClock")
     }
 
     // Idle Claude session + you're at the Mac → open the 5h window now, so its
     // reset comes sooner. Retried at most every 15 min.
     private func maybeStartClock(now: Date) {
+        // In a quota-bearing push, independent absence of five_hour means no
+        // active 5h window. Synthesize the idle shape only for this decision;
+        // the UI continues to show the provider data exactly as reported.
+        let clockSession = claude.session ?? (claude.hasData
+            ? UsageWindow(usedPercent: 0, resetsAt: nil, windowSeconds: 18000)
+            : nil)
         guard autoClockEnabled, !clockStarting, !demoActive,
-              SessionClock.shouldStart(session: claude.session, dataIsStale: claude.isStale,
+              SessionClock.shouldStart(session: clockSession, dataIsStale: claude.isStale,
                                        userIdleSeconds: UserPresence.idleSeconds,
                                        screenLocked: UserPresence.screenLocked,
                                        running: claudeRunning, lastAttempt: lastClockAttempt, now: now)
@@ -271,15 +338,19 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    // After MeowBar opens the window the usage API can lag (or be rate-
-    // limited) — show the estimated reset until it reports the real one.
+    // After MeowBar opens the window the next quota-bearing status-line push
+    // can lag. Expose the approximate reset as a clearly labelled estimate,
+    // but never resurrect the expired window's old percentage as live data.
     private func withClock(_ u: ProviderUsage, now: Date) -> ProviderUsage {
+        let clockSession = u.session ?? (u.hasData
+            ? UsageWindow(usedPercent: 0, resetsAt: nil, windowSeconds: 18000)
+            : nil)
         guard let started = UserDefaults.standard.object(forKey: "meowbar.clockStartedAt") as? Date,
-              SessionClock.isIdle(u.session, now: now) else { return u }
+              SessionClock.isIdle(clockSession, now: now) else { return u }
         let reset = SessionClock.estimatedReset(startedAt: started)
         guard reset > now else { return u }
         var out = u
-        out.session?.resetsAt = reset
+        out.estimatedSessionReset = reset
         return out
     }
 
@@ -470,7 +541,8 @@ final class UsageStore: ObservableObject {
         // Always keep the usage metric visible. Transient state is appended,
         // so an alert or running task never hides the useful percentage.
         func entry(_ resource: String, _ name: String, _ pct: Double?, _ sev: Double?,
-                   _ resetAt: Date?, _ eta: TimeInterval?, _ stale: Bool) -> NSAttributedString {
+                   _ resetAt: Date?, _ eta: TimeInterval?, _ stale: Bool,
+                   unlimited: Bool = false) -> NSAttributedString {
             // Freshly-reset limits glow green for a minute — a flash, not a state.
             let celebrating = (celebrateUntil ?? .distantPast) > Date()
             // Stale (rate-limited, last-good cache) reads muted: "~24%" in
@@ -503,7 +575,7 @@ final class UsageStore: ObservableObject {
             default:
                 // Unlimited plans carry no windows — a ∞ reads truer than "–".
                 metric = pct.map { String(format: "%.0f%%", $0) }
-                    ?? (resource == "devin" && devin.noteAccent == "unlimited" ? "∞" : "–")
+                    ?? (unlimited ? "∞" : "–")
             }
             s.append(NSAttributedString(
                 string: " " + (stale && pct != nil ? "~" : "") + metric,
@@ -577,7 +649,8 @@ final class UsageStore: ObservableObject {
             }
             let stale = e.2.isStale && Date().timeIntervalSince(e.2.fetchedAt) >= 60
             t.append(entry(e.0, e.1, e.2.displayLeft, e.2.worstUsed,
-                           e.2.displayReset, e.2.displayTimeToEmpty, stale))
+                           e.2.displayReset, e.2.displayTimeToEmpty, stale,
+                           unlimited: e.2.noteAccent == "unlimited"))
         }
         return t
     }
@@ -592,12 +665,13 @@ final class UsageStore: ObservableObject {
     var menuToolTip: String {
         func line(_ u: ProviderUsage) -> String {
             func lbl(_ w: UsageWindow?) -> String? {
-                guard let w else { return nil }
-                let span = (w.windowSeconds ?? 0) >= 86400 ? "1d" : "\(Int((w.windowSeconds ?? 18000) / 3600))h"
+                guard let w, !w.isUnknown() else { return nil }
+                let seconds = w.windowSeconds ?? 18000
+                let span = seconds >= 86400 ? "\(Int((seconds / 86400).rounded()))d" : "\(Int(seconds / 3600))h"
                 return String(format: "%@ %.0f%% left", span, 100 - w.usedPercent)
             }
             var nums = [lbl(u.session), lbl(u.weekly)].compactMap { $0 }
-            for e in u.extras ?? [] {
+            for e in u.extras ?? [] where !e.window.isUnknown() {
                 nums.append("\(e.label.lowercased()) \(Int(max(0, 100 - e.window.usedPercent)))% left")
             }
             let numsJoined = nums.joined(separator: " · ")
@@ -668,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🐱"
-        statusItem.button?.toolTip = "Claude / Codex usage"
+        statusItem.button?.toolTip = "MeowBar usage limits"
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.target = self
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -710,7 +784,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.layoutIsland(title: title)
         }
         store.onAlert = { [weak self] in self?.flashMenuItem() }
-        // First run explains the Keychain prompt before anything triggers it.
+        // First run explains local credential use before anything reads it.
         if UserDefaults.standard.bool(forKey: "meowbar.onboarded")
             || ProcessInfo.processInfo.environment["MEOWBAR_DEMO"] != nil {
             beginMonitoring()
@@ -747,7 +821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.applyPosition()
             self?.applyHotKey()
             self?.store.onUpdate?()
-            self?.store.refresh()
+            self?.store.refresh(userInitiated: true)
         }
         NotificationCenter.default.addObserver(forName: .init("meowbar.openSettings"),
                                                object: nil, queue: .main) { [weak self] _ in
@@ -830,7 +904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let key = event.charactersIgnoringModifiers?.lowercased() {
                 switch key {
                 case "r":
-                    self.store.refresh()
+                    self.store.refresh(userInitiated: true)
                     return nil
                 case "q":
                     NSApp.terminate(nil)
@@ -1161,15 +1235,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: view)
     }
 
-    @objc private func menuRefresh() { store.refresh() }
+    @objc private func menuRefresh() { store.refresh(userInitiated: true) }
     @objc private func menuSettings() { openSettings() }
     @objc private func menuAbout() { openAbout() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
     @objc private func menuCheckUpdates() { store.checkForUpdate() }
-    @objc private func menuDownloadUpdate() {
-        guard let update = store.update, let url = UpdateCheck.downloadURL(update) else { return }
-        NSWorkspace.shared.open(url)
-    }
+    @objc private func menuDownloadUpdate() { store.downloadUpdate() }
 
     @objc private func togglePopover() {
         if clearOrphanedPopover() { return }
@@ -1193,7 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         store.acknowledgeAlerts()
-        store.refresh()
+        store.refresh(userInitiated: true)
         if let bg = islandPanel?.contentView as? IslandView, islandPanel?.isVisible == true {
             // Anchor to the black body, not the hover strip — the arrow
             // should point at the island, not the notch band above it.

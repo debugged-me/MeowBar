@@ -24,7 +24,11 @@ swiftc -O -target arm64-apple-macos14.0 \
 # "Always fresh" setting is enabled (pushes rate_limits to us, zero polling)
 swiftc -O -target arm64-apple-macos14.0 \
     -o "$APP/Contents/MacOS/meowbar-statusline" \
-    MeowBar/Sources/statusline/main.swift
+    MeowBar/Sources/statusline/main.swift \
+    MeowBar/Sources/Core/Models.swift \
+    MeowBar/Sources/Core/ProviderParsing.swift \
+    MeowBar/Sources/Core/ProcessRunner.swift \
+    MeowBar/Sources/Core/SecuritySupport.swift
 
 if [ "$SIGN_ID" = "-" ]; then
     codesign --force --sign - "$APP"
@@ -65,7 +69,8 @@ end tell
 FEOF
 
 rm -f build/MeowBar.dmg
-hdiutil create -volname "MeowBar" -srcfolder "$STAGING" -ov -format UDZO build/MeowBar.dmg >/dev/null
+diskutil image create from --format UDZO --volumeName "MeowBar" "$STAGING" build/MeowBar.dmg >/dev/null
+hdiutil verify build/MeowBar.dmg >/dev/null
 rm -rf "$(dirname "$STAGING")"
 
 if [ "$SIGN_ID" != "-" ]; then
@@ -77,9 +82,15 @@ if [ "$SIGN_ID" != "-" ]; then
 fi
 
 # Update feed read by the in-app check (MeowBarUpdateURL in Info.plist points
-# at wherever this file is hosted; "url" resolves relative to it).
-printf '{ "version": "%s", "url": "MeowBar.dmg" }\n' "$VERSION" > build/version.json
+# at wherever this file is hosted; "url" resolves relative to it). The digest
+# covers the final signed/stapled artifact, so it is computed after notarization.
+SHA256=$(shasum -a 256 build/MeowBar.dmg | awk '{print $1}')
+BYTES=$(stat -f %z build/MeowBar.dmg)
+printf '%s  %s\n' "$SHA256" "MeowBar.dmg" > build/MeowBar.dmg.sha256
+printf '{ "version": "%s", "url": "MeowBar.dmg", "sha256": "%s", "bytes": %s }\n' \
+    "$VERSION" "$SHA256" "$BYTES" > build/version.json
 
 cp build/MeowBar.dmg ./MeowBar.dmg   # sits next to index.html — same layout as production
 cp build/version.json ./version.json
-echo "Built build/MeowBar.dmg + version.json"
+cp build/MeowBar.dmg.sha256 ./MeowBar.dmg.sha256
+echo "Built build/MeowBar.dmg + version.json (sha256: $SHA256)"

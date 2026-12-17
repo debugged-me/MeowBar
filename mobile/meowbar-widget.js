@@ -4,14 +4,17 @@
 // 3. Lock screen → customize → add widget → Scriptable → pick "MeowBar"
 // Works on your home WiFi. Away from home? Use Tailscale to reach your Mac.
 
-const ENDPOINT = "http://Clarks-MacBook-Air.local/MeowBar/mobile/usage.json";
+// The setup page rewrites this placeholder to the Mac that served it.
+const ENDPOINT = "http://YOUR-MAC.local/MeowBar/mobile/usage.json";
 
 const fam = config.widgetFamily || "";
 const w = new ListWidget();
 w.backgroundColor = new Color("#0a0a0a");
 
 function left(win) {
-  return win ? Math.max(0, 100 - Math.round(win.usedPercent)) : null;
+  if (!win) return null;
+  if (win.resetsAt && win.resetsAt <= Date.now() / 1000) return null; // expired = unknown, not zero
+  return Math.max(0, 100 - Math.round(win.usedPercent));
 }
 
 function worst(p) {
@@ -41,13 +44,14 @@ async function main() {
 
   if (data) {
     if (fam === "accessoryCircular") {
-      const worstPct = Math.min(...data.map(worst).filter((x) => x !== null));
+      const pcts = data.map(worst).filter((x) => x !== null);
+      const worstPct = pcts.length ? Math.min(...pcts) : null;
       w.addSpacer();
       const stack = w.addStack();
       stack.addSpacer();
-      const big = stack.addText(worstPct + "%");
+      const big = stack.addText(worstPct === null ? "—" : worstPct + "%");
       big.font = Font.boldSystemFont(22);
-      big.textColor = worstPct <= 10 ? Color.red() : Color.white();
+      big.textColor = worstPct !== null && worstPct <= 10 ? Color.red() : Color.white();
       stack.addSpacer();
       w.addSpacer();
       const sub = w.addText("left");
@@ -57,7 +61,8 @@ async function main() {
     } else if (fam === "accessoryInline") {
       const t = w.addText(data.map((p) => {
         const s = left(p.session);
-        return p.name + " " + (s === null ? (worst(p) ?? "∞") + "%" : s + "%");
+        const value = s === null ? worst(p) : s;
+        return p.name + " " + (value === null ? "—" : value + "%");
       }).join("  "));
       t.font = Font.systemFont(12);
     } else {

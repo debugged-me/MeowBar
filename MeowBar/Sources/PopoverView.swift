@@ -68,6 +68,24 @@ struct PopoverView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
+            if let advice = UsageAdvisor.advice(providers: providers) {
+                Label {
+                    Text(advice)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(supportingText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "lightbulb")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(colorScheme == .dark ? 0.10 : 0.07),
+                            in: .rect(cornerRadius: 10))
+                .accessibilityElement(children: .combine)
+            }
             ForEach(Array(providers.enumerated()), id: \.offset) { i, usage in
                 ProviderBlock(usage: usage,
                               running: runningFlag(usage.name),
@@ -144,8 +162,7 @@ struct PopoverView: View {
     private var statusLine: (text: String, color: Color) {
         if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 100 }) {
             // The one fact you opened this for: when you can work again.
-            let reset = u.allWindows.compactMap(\.resetsAt)
-                .filter { $0 > Date() }.min()
+            let reset = u.blocker?.resetsAt.flatMap { $0 > Date() ? $0 : nil }
             return ("\(u.name) maxed" + (reset.map { " · back in \(Countdown.compact(to: $0))" } ?? ""), .red)
         }
         if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 90 }) {
@@ -183,7 +200,7 @@ struct PopoverView: View {
                     .textCase(.uppercase)
             }
             Spacer()
-            Button { store.refresh() } label: {
+            Button { store.refresh(userInitiated: true) } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.caption.weight(.semibold))
                     .frame(width: 22, height: 22)
@@ -207,9 +224,12 @@ struct PopoverView: View {
                 NotificationCenter.default.post(name: .init("meowbar.openSettings"), object: nil)
             }
             .keyboardShortcut(",")
-            if let update = store.update, let url = UpdateCheck.downloadURL(update) {
+            if let update = store.update, UpdateCheck.downloadURL(update) != nil {
                 Divider()
-                Button("Download MeowBar \(update.version)…") { NSWorkspace.shared.open(url) }
+                Button(store.updateDownloading ? "Downloading MeowBar \(update.version)…" : "Download MeowBar \(update.version)…") {
+                    store.downloadUpdate()
+                }
+                .disabled(store.updateDownloading)
             } else if UpdateCheck.feedURL != nil {
                 Button("Check for Updates…") {
                     NotificationCenter.default.post(name: .init("meowbar.checkUpdates"), object: nil)
@@ -339,6 +359,22 @@ struct ProviderBlock: View {
         return nil
     }
 
+    private var stateDescription: String {
+        if running { return "running" }
+        if usage.action != nil { return "action required" }
+        if usage.isStale { return "showing stale data" }
+        if let error = usage.error?.lowercased() {
+            if error.contains("offline") || error.contains("network") || error.contains("connect") {
+                return "disconnected"
+            }
+            if error.contains("rate limit") || error.contains("429") || error.contains("backing off") {
+                return "rate limited"
+            }
+            return "attention needed"
+        }
+        return usage.hasData ? "idle" : "no quota data"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             // header: icon + name (› opens history) + running/stale …… plan pill
@@ -350,6 +386,7 @@ struct ProviderBlock: View {
                         .foregroundStyle(brandColor)
                         .frame(width: 22, height: 22)
                         .background(brandColor.opacity(colorScheme == .dark ? 0.17 : 0.10), in: .circle)
+                        .accessibilityHidden(true)
                 }
                 let name = Text(usage.name).font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary).lineLimit(1)
@@ -370,6 +407,9 @@ struct ProviderBlock: View {
                     }
                     .buttonStyle(.plain)
                     .help(expanded.wrappedValue ? "Hide history" : "Show the last 7 days")
+                    .accessibilityLabel("\(usage.name), \(stateDescription)")
+                    .accessibilityValue(expanded.wrappedValue ? "expanded" : "collapsed")
+                    .accessibilityHint(expanded.wrappedValue ? "Hide task timing and history" : "Show task timing and the last 7 days")
                 } else {
                     name
                 }
@@ -389,6 +429,7 @@ struct ProviderBlock: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(supportingText(colorScheme))
                         .help("Last numbers MeowBar got — it keeps retrying")
+                        .accessibilityLabel("Stale data from \(Countdown.ago(usage.fetchedAt))")
                 }
                 // Hidden while running — the running chip takes its slot, and
                 // the burn is in the dropdown anyway; keeps the plan pill uncut.
@@ -451,7 +492,7 @@ struct ProviderBlock: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Button(action.title) {
                         UsageService.perform(action)
-                        store?.refresh()
+                        store?.refresh(userInitiated: true)
                     }
                     .controlSize(.small)
                 } else {
@@ -465,6 +506,14 @@ struct ProviderBlock: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .help(err)
                 }
+            }
+
+            if let estimate = usage.estimatedSessionReset, estimate > Date() {
+                Label("clock started · estimated reset in \(Countdown.compact(to: estimate))",
+                      systemImage: "clock")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(supportingText(colorScheme))
+                    .help("MeowBar's one-word Claude prompt started a new 5-hour window. Exact usage appears after Claude Code pushes fresh quota data.")
             }
 
             let unlimited = usage.noteAccent == "unlimited" && !usage.hasData
@@ -653,6 +702,8 @@ private struct Sparkline: View {
                     hover = nil
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Hourly burn over the last 24 hours. Peak hour burned \(Int((values.max() ?? 0).rounded())) percent.")
         }
     }
 }
@@ -671,7 +722,27 @@ struct WindowRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if let w {
+        if let w, w.isUnknown() {
+            // A reset instant in the past is not evidence of a fresh 0% window.
+            // Say the value is unknown instead of letting stale percentages or
+            // a perpetual "resetting now" masquerade as live quota data.
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .lastTextBaseline) {
+                    Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
+                    Spacer()
+                    Text("unknown")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(supportingText(colorScheme))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.07), in: .capsule)
+                }
+                Text("reset passed · waiting for fresh quota data")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(supportingText(colorScheme))
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): quota unknown, waiting for fresh data")
+        } else if let w {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .lastTextBaseline) {
                     Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
@@ -720,6 +791,8 @@ struct WindowRow: View {
                 Spacer()
                 Text("—").font(.caption).foregroundStyle(supportingText(colorScheme))
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): no quota window reported")
         }
     }
 

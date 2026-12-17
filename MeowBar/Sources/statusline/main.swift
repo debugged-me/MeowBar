@@ -18,53 +18,31 @@ let stdinData = FileHandle.standardInput.readDataToEndOfFile()
 
 // --- snapshot --------------------------------------------------------------
 if let root = try? JSONSerialization.jsonObject(with: stdinData) as? [String: Any] {
-    var snap: [String: Any] = ["observed_at": Date().timeIntervalSince1970]
-    if let v = root["version"] as? String { snap["claude_version"] = v }
-
-    // Tolerant: window key names have drifted between releases
-    // (five_hour/seven_day plus sonnet/opus/oauth_apps variants).
-    var windows: [String: Any] = [:]
-    if let rl = root["rate_limits"] as? [String: Any] {
-        for (key, val) in rl {
-            guard let w = val as? [String: Any] else { continue }
-            var win: [String: Any] = [:]
-            if let p = w["used_percentage"] as? Double { win["used_percentage"] = p }
-            else if let p = w["used_percentage"] as? Int { win["used_percentage"] = p }
-            else if let p = w["utilization"] as? Double { win["used_percentage"] = p }
-            if let r = w["resets_at"] as? String { win["resets_at"] = r }
-            else if let r = w["resets_at"] as? Double { win["resets_at"] = r }
-            if !win.isEmpty { windows[key] = win }
-        }
-    }
-    if !windows.isEmpty { snap["windows"] = windows }
-
-    try? FileManager.default.createDirectory(atPath: supportDir, withIntermediateDirectories: true)
-    if let data = try? JSONSerialization.data(withJSONObject: snap) {
-        // atomic replace so a reader never sees a torn file
-        let tmp = snapshotPath + ".tmp"
-        try? data.write(to: URL(fileURLWithPath: tmp))
-        _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: snapshotPath),
-                                                   withItemAt: URL(fileURLWithPath: tmp))
-        if FileManager.default.fileExists(atPath: tmp) { try? FileManager.default.removeItem(atPath: tmp) }
+    let snap = ClaudeStatuslineExtractor.snapshot(root: root)
+    // Initial renders can omit rate_limits until the session's first API
+    // response. That absence is not evidence that account windows are idle,
+    // so it must not overwrite the last quota-bearing snapshot.
+    if snap["windows"] != nil,
+       let data = try? JSONSerialization.data(withJSONObject: snap) {
+        // Owner-only atomic replace: the snapshot is quota metadata, not a
+        // secret, but it should still never be world-readable or torn.
+        _ = SecureFileStore.writeAtomic(data, to: snapshotPath)
     }
 }
 
 // --- chain to the original status line -------------------------------------
 func chain() -> String? {
-    guard let data = FileManager.default.contents(atPath: originalPath),
+    guard let data = SecureFileStore.read(atPath: originalPath),
           let orig = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let cmd = orig["command"] as? String, !cmd.isEmpty else { return nil }
-    let p = Process(), inp = Pipe(), out = Pipe()
+    let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/sh")
     p.arguments = ["-c", cmd]
-    p.standardInput = inp
-    p.standardOutput = out
     p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return nil }
-    try? inp.fileHandleForWriting.write(contentsOf: stdinData)
-    try? inp.fileHandleForWriting.close()
-    let result = out.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
+    // A user-chained status line may block or stop reading stdin. Never let it
+    // stall Claude Code's renderer; two seconds is already generous for a prompt.
+    let (status, result) = ProcessRunner.run(p, timeout: 2, input: stdinData)
+    guard status == 0 else { return nil }
     return String(data: result, encoding: .utf8)
 }
 
