@@ -1,6 +1,6 @@
 import SwiftUI
 
-// First launch: explain the one Keychain prompt before it appears, and offer
+// First launch: explain local credential use before it happens, and offer
 // the three things worth deciding up front. Each choice stays in Settings.
 struct OnboardingView: View {
     struct Choices {
@@ -11,8 +11,8 @@ struct OnboardingView: View {
 
     var onDone: (Choices) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var alwaysFresh = true
-    @State private var autoClock = true
+    @State private var alwaysFresh = false
+    @State private var autoClock = false
     @State private var launchAtLogin = true
     @State private var appeared = false
 
@@ -54,7 +54,7 @@ struct OnboardingView: View {
             }
 
             Label {
-                Text("macOS will ask once to let MeowBar read **Claude Code-credentials** from your Keychain. Choose **Always Allow** — it's only used to ask Anthropic for your usage.")
+                Text("MeowBar uses the sign-in already stored by each provider's own CLI. It never asks for your password, never uploads credentials, and Claude numbers arrive only if you enable the status-line bridge below.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
@@ -74,9 +74,9 @@ struct OnboardingView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 option($alwaysFresh, icon: "bolt.horizontal.fill", "Always-fresh Claude numbers",
-                       "Claude Code reports its limits to MeowBar through its status line. Your current status line keeps working.")
+                       "Claude Code reports its limits through its status line. This updates Claude Code's statusLine setting; your current status line keeps working and is restored if you turn it off.")
                 option($autoClock, icon: "clock.arrow.circlepath", "Start Claude's 5h clock automatically",
-                       "When the session is idle and you're at your Mac, MeowBar sends a one-word prompt so the window — and its reset — starts sooner.")
+                       "When the session is idle and you're at your Mac, MeowBar sends a one-word Haiku prompt so the window starts sooner. Uses a little Claude quota; requires one prior quota report.")
                 option($launchAtLogin, icon: "power", "Launch at login", nil)
             }
 

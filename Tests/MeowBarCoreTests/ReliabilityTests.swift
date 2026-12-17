@@ -30,6 +30,13 @@ final class ProcessRunnerTests: XCTestCase {
         XCTAssertEqual(String(data: r.output, encoding: .utf8), "hello\n")
     }
 
+    func testStdinReachesChildBeforeItExits() {
+        let input = Data("hello stdin\n".utf8)
+        let r = ProcessRunner.run(shell("cat"), timeout: 5, input: input)
+        XCTAssertEqual(r.status, 0)
+        XCTAssertEqual(r.output, input)
+    }
+
     func testLargeOutputDoesNotDeadlock() {
         // Far past the 64KB pipe buffer.
         let start = Date()
@@ -150,7 +157,7 @@ final class MergeTests: XCTestCase {
     func testSignInProblemsStillShow() {
         var failed = ProviderUsage(name: "Claude")
         failed.error = "Claude session rejected"
-        failed.action = .renewClaude
+        failed.action = .runInTerminal("claude auth login")
         let m = ProviderUsage.merge(failed, over: good(fetched: 600), now: now)
         XCTAssertNil(m.session)
         XCTAssertEqual(m.error, "Claude session rejected")

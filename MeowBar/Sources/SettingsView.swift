@@ -27,7 +27,7 @@ struct SettingsView: View {
     @AppStorage("meowbar.showDevin") var showDevin = false
     @AppStorage("meowbar.nudgeOnlyActive") var nudgeOnlyActive = false
     @AppStorage("meowbar.launchAtLogin") var launchAtLogin = false
-    @AppStorage("meowbar.autoClock") var autoClock = true
+    @AppStorage("meowbar.autoClock") var autoClock = false
     @AppStorage("meowbar.hotkey") var hotkey = HotKey.defaultID
     @State private var bridgeError: String? = nil
     @State private var bridgeInstalled = false
@@ -102,7 +102,7 @@ struct SettingsView: View {
                 Toggle(isOn: $alwaysFresh) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Always fresh")
-                        Text("Claude Code reports its limits to MeowBar through its status line — no polling, no rate-limit delays. Numbers update after each message.")
+                        Text("Claude Code reports its limits to MeowBar through its status line — no polling, no rate-limit delays. Enabling this updates Claude Code's statusLine setting; disabling restores your original status line.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -116,7 +116,7 @@ struct SettingsView: View {
                 Toggle(isOn: $autoClock) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Start the 5h clock automatically")
-                        Text("When the session is idle and you're at your Mac, MeowBar sends a one-word prompt (Haiku) so the window — and its reset — starts sooner.")
+                        Text("When the session is idle and you're at your Mac, MeowBar sends a one-word Haiku prompt so the window starts sooner. Uses a little Claude quota; requires one prior quota report.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -141,12 +141,15 @@ struct SettingsView: View {
                     Text(UpdateCheck.currentVersion)
                         .foregroundStyle(.secondary)
                 }
-                if let update = store.update, let url = UpdateCheck.downloadURL(update) {
+                if let update = store.update, UpdateCheck.downloadURL(update) != nil {
                     HStack {
                         Text("MeowBar \(update.version) is available")
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Download…") { NSWorkspace.shared.open(url) }
+                        Button(store.updateDownloading ? "Downloading…" : "Download…") {
+                            store.downloadUpdate()
+                        }
+                        .disabled(store.updateDownloading)
                     }
                 } else if UpdateCheck.feedURL != nil {
                     HStack {
@@ -213,7 +216,8 @@ struct SettingsView: View {
                 bridgeError = nil
             } catch {
                 bridgeError = error.localizedDescription
-                alwaysFresh = false
+                bridgeInstalled = StatuslineBridge.isInstalled
+                alwaysFresh = bridgeInstalled
             }
             changed()
         }

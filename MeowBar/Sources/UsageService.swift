@@ -1,5 +1,4 @@
 import Foundation
-import CommonCrypto
 import SQLite3
 import UserNotifications
 
@@ -26,9 +25,28 @@ enum UsageError: LocalizedError {
 
 // MARK: - HTTP helper
 
-private func httpRequest(_ url: String, method: String = "GET",
+// Provider requests carry bearer tokens. Refusing redirects means a redirect
+// can never forward those credentials to an unexpected destination; callers
+// validate the destination URL before constructing the request.
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private let providerURLSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 15
+    config.timeoutIntervalForResource = 20
+    return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+}()
+
+private func httpRequest(_ url: URL, method: String = "GET",
                          headers: [String: String] = [:], jsonBody: [String: Any]? = nil) async throws -> (Int, Data, [String: String]) {
-    var req = URLRequest(url: URL(string: url)!)
+    var req = URLRequest(url: url)
     req.httpMethod = method
     req.timeoutInterval = 15
     for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -36,7 +54,7 @@ private func httpRequest(_ url: String, method: String = "GET",
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
     }
-    let (data, resp) = try await URLSession.shared.data(for: req)
+    let (data, resp) = try await providerURLSession.data(for: req)
     let http = resp as? HTTPURLResponse
     let hdrs = (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) {
         $0["\($1.key)".lowercased()] = "\($1.value)"
@@ -48,12 +66,24 @@ private func jsonDict(_ data: Data) -> [String: Any] {
     (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
 
-// MARK: - Keychain (Claude Code credentials)
+// MARK: - CLI discovery and process execution
 
-private func runProcess(_ launch: String, _ args: [String], timeout: TimeInterval = 30) -> (Int32, String) {
+private func cliEnvironment(for binary: String? = nil) -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    var dirs: [String] = []
+    if let binary { dirs.append((binary as NSString).deletingLastPathComponent) }
+    dirs += ["/opt/homebrew/bin", "/usr/local/bin"]
+    dirs.append(env["PATH"] ?? "/usr/bin:/bin")
+    env["PATH"] = dirs.joined(separator: ":")
+    return env
+}
+
+private func runProcess(_ launch: String, _ args: [String], timeout: TimeInterval = 30,
+                        cliPathEnvironment: Bool = false) -> (Int32, String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: launch)
     p.arguments = args
+    if cliPathEnvironment { p.environment = cliEnvironment(for: launch) }
     let (status, out) = ProcessRunner.run(p, timeout: timeout)
     return (status, String(data: out, encoding: .utf8) ?? "")
 }
@@ -86,268 +116,47 @@ private func cliPath(_ name: String) -> String? {
     return nil
 }
 
-private let claudeService = "Claude Code-credentials"
+// MARK: - Provider-local credential discovery (read-only)
 
-// Keychain accounts holding a "Claude Code-credentials" item (current user first).
-// Duplicate items can exist, e.g. after a macOS username change.
-// Dumping the whole login keychain every 30s just to find account names is
-// wasteful — they change about never. Cached 10 min (only a clean dump).
-private var claudeAccountsCache: (at: Date, accounts: [String])?
+// MeowBar no longer reads provider-owned keychain items, refreshes OAuth
+// tokens, or rewrites CLI credential files. Claude and Codex usage come from
+// their CLIs' own interfaces. Devin has no documented machine-readable quota
+// command yet; its documented CLI credentials file is read-only and used only
+// for the read-only quota query below.
 
-private func claudeKeychainAccounts() -> [String] {
-    if let c = claudeAccountsCache, Date().timeIntervalSince(c.at) < 600 { return c.accounts }
-    var accts = [NSUserName()]
-    let loginKeychain = NSHomeDirectory() + "/Library/Keychains/login.keychain-db"
-    let (status, dump) = runProcess("/usr/bin/security", ["dump-keychain", loginKeychain])
-    defer { if status == 0 { claudeAccountsCache = (Date(), accts) } }
-    var acct: String? = nil, isClaude = false
-    func flush() {
-        if isClaude, let a = acct, !accts.contains(a) { accts.append(a) }
-        acct = nil; isClaude = false
+private func devinCredentialsPath() -> String {
+    if let xdg = ProcessInfo.processInfo.environment["XDG_DATA_HOME"],
+       xdg.hasPrefix("/") {
+        return xdg + "/devin/credentials.toml"
     }
-    for line in dump.split(separator: "\n") {
-        if line.hasPrefix("keychain:") || line.hasPrefix("class:") { flush() }
-        if let m = line.range(of: "\"acct\"<blob>=\"[^\"]*\"", options: .regularExpression) {
-            acct = String(line[m]).components(separatedBy: "\"")[3]
-        }
-        if line.contains("\"svce\"<blob>=\"\(claudeService)\"") { isClaude = true }
-    }
-    flush()
-    return accts
+    return NSHomeDirectory() + "/.local/share/devin/credentials.toml"
 }
 
-// Returns credentials plus the keychain account they came from, so refreshes
-// write back to the same item. Picks the freshest item when duplicates exist.
-private func loadClaudeCredentials() throws -> (cred: [String: Any], account: String) {
-    var best: (dict: [String: Any], acct: String, exp: Double)? = nil
-    for acct in claudeKeychainAccounts() {
-        let (status, out) = runProcess("/usr/bin/security",
-            ["find-generic-password", "-s", claudeService, "-a", acct, "-w"])
-        guard status == 0,
-              let dict = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any],
-              let oauth = dict["claudeAiOauth"] as? [String: Any] else { continue }
-        let exp = (oauth["expiresAt"] as? Double) ?? (oauth["expiresAt"] as? Int).map(Double.init) ?? 0
-        if best == nil || exp > best!.exp { best = (dict, acct, exp) }
+private func loadDevinCredential() throws -> DevinCLICredential {
+    let path = devinCredentialsPath()
+    guard let data = SecureFileStore.read(atPath: path),
+          let text = String(data: data, encoding: .utf8),
+          let cred = DevinCLICredentialParser.parse(text) else {
+        throw UsageError.actionable(
+            "Devin CLI isn't signed in — sign in with `devin auth login`",
+            .runInTerminal("devin auth login"))
     }
-    if let best { return (best.dict, best.acct) }
-    // fallback: file-based credentials
-    let path = NSHomeDirectory() + "/.claude/.credentials.json"
-    if let data = FileManager.default.contents(atPath: path),
-       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       dict["claudeAiOauth"] != nil {
-        return (dict, NSUserName())
+    guard EndpointSecurity.secureBaseURL(cred.apiServerURL) != nil else {
+        throw UsageError.actionable(
+            "Devin's configured API server is not a valid HTTPS endpoint — sign in again with `devin auth login`",
+            .runInTerminal("devin auth login"))
     }
-    throw UsageError.noCredentials("No Claude credentials found — sign in with `claude` first")
+    return cred
 }
 
-private func saveClaudeCredentials(_ dict: [String: Any], account: String) {
-    guard let data = try? JSONSerialization.data(withJSONObject: dict),
-          let json = String(data: data, encoding: .utf8) else { return }
-    _ = runProcess("/usr/bin/security", ["add-generic-password", "-U", "-a", account, "-s", claudeService, "-w", json])
-}
-
-private func refreshClaudeToken(_ cred: [String: Any], account: String) async throws -> [String: Any] {
-    guard let oauth = cred["claudeAiOauth"] as? [String: Any],
-          let refresh = oauth["refreshToken"] as? String, !refresh.isEmpty else {
-        throw UsageError.refreshFailed("Claude token expired — run `claude` once to sign in again")
+private func devinStatusEndpoint(_ credential: DevinCLICredential) throws -> URL {
+    guard let base = EndpointSecurity.secureBaseURL(credential.apiServerURL),
+          let url = EndpointSecurity.endpoint(
+            base: base,
+            pathSuffix: "/exa.seat_management_pb.SeatManagementService/GetUserStatus") else {
+        throw UsageError.actionable("Devin's API server URL is invalid", nil)
     }
-    let (status, data, _) = try await httpRequest(
-        "https://api.anthropic.com/v1/oauth/token", method: "POST",
-        headers: ["User-Agent": "claude-cli/2.0.30 (external, cli)"],
-        jsonBody: [
-            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-        ])
-    let resp = jsonDict(data)
-    guard status == 200, let access = resp["access_token"] as? String else {
-        throw UsageError.refreshFailed("Claude token expired and refresh failed — run `claude` once to sign in again")
-    }
-    var updated = cred
-    var newOAuth = oauth
-    newOAuth["accessToken"] = access
-    if let r = resp["refresh_token"] as? String { newOAuth["refreshToken"] = r }
-    let expiresIn = (resp["expires_in"] as? Double) ?? (resp["expires_in"] as? Int).map(Double.init) ?? 28800
-    newOAuth["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
-    updated["claudeAiOauth"] = newOAuth
-    saveClaudeCredentials(updated, account: account)
-    return updated
-}
-
-private func claudeExpiresAt(_ cred: [String: Any]) -> Double {
-    guard let oauth = cred["claudeAiOauth"] as? [String: Any] else { return 0 }
-    return (oauth["expiresAt"] as? Double) ?? (oauth["expiresAt"] as? Int).map(Double.init) ?? 0
-}
-
-// Claude Code renews its own OAuth token on startup, so when ours is expired
-// (and self-refresh failed) we probe `claude auth status` — and if that didn't
-// renew, boot the CLI headless for a few seconds with /exit piped in. Nothing
-// is sent to the API. Backed off so a signed-out user doesn't respawn it
-// every refresh cycle.
-private var claudeReviveBlockedUntil = Date.distantPast
-
-private func reviveClaudeToken() -> Bool {
-    guard Date() >= claudeReviveBlockedUntil, let bin = cliPath("claude") else { return false }
-    claudeReviveBlockedUntil = Date().addingTimeInterval(30 * 60)
-    _ = runProcess(bin, ["auth", "status", "--json"], timeout: 15)
-    if let (c, _) = try? loadClaudeCredentials(),
-       claudeExpiresAt(c) > Date().timeIntervalSince1970 * 1000 { return true }
-    _ = runProcess("/bin/sh", ["-c", "printf '/exit\\n' | \"\(bin)\""], timeout: 15)
-    if let (c, _) = try? loadClaudeCredentials(),
-       claudeExpiresAt(c) > Date().timeIntervalSince1970 * 1000 { return true }
-    return false
-}
-
-private func claudeAccessToken() async throws -> String {
-    var (cred, account) = try loadClaudeCredentials()
-    var oauth = cred["claudeAiOauth"] as! [String: Any]
-    let expiresAt = claudeExpiresAt(cred)
-    if expiresAt < Date().timeIntervalSince1970 * 1000 {
-        do {
-            cred = try await refreshClaudeToken(cred, account: account)
-        } catch {
-            // Refresh token rejected too — let Claude Code renew itself.
-            if reviveClaudeToken(), let (fresh, acct) = try? loadClaudeCredentials() {
-                cred = fresh; account = acct
-            } else { throw error }
-        }
-        oauth = cred["claudeAiOauth"] as! [String: Any]
-    }
-    guard let token = oauth["accessToken"] as? String else {
-        throw UsageError.noCredentials("No Claude access token — run `claude` once")
-    }
-    return token
-}
-
-// MARK: - Codex credentials (~/.codex/auth.json)
-
-private let codexAuthPath = NSHomeDirectory() + "/.codex/auth.json"
-
-private func loadCodexAuth() throws -> [String: Any] {
-    guard let data = FileManager.default.contents(atPath: codexAuthPath),
-          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let tokens = dict["tokens"] as? [String: Any],
-          tokens["access_token"] is String else {
-        throw UsageError.noCredentials("No Codex credentials — sign in with `codex` first")
-    }
-    return dict
-}
-
-private func saveCodexAuth(_ dict: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted) else { return }
-    try? FileManager.default.copyItem(atPath: codexAuthPath, toPath: codexAuthPath + ".meowbar-bak")
-    try? data.write(to: URL(fileURLWithPath: codexAuthPath))
-}
-
-private func refreshCodexToken(_ auth: [String: Any]) async throws -> [String: Any] {
-    guard let tokens = auth["tokens"] as? [String: Any],
-          let refresh = tokens["refresh_token"] as? String, !refresh.isEmpty else {
-        throw UsageError.refreshFailed("Codex token expired — run `codex` once to sign in again")
-    }
-    var clientId = "app_EMoamEEZ73f0CkXaXp7hrann"
-    if let tok = tokens["access_token"] as? String, let aud = jwtAudience(tok) { clientId = aud }
-    let (status, data, _) = try await httpRequest(
-        "https://auth.openai.com/oauth/token", method: "POST",
-        headers: ["User-Agent": "codex-cli"],
-        jsonBody: ["client_id": clientId, "grant_type": "refresh_token", "refresh_token": refresh])
-    let resp = jsonDict(data)
-    guard status == 200, let access = resp["access_token"] as? String else {
-        throw UsageError.refreshFailed("Codex token expired and refresh failed — run `codex` once")
-    }
-    var updated = auth
-    var newTokens = tokens
-    newTokens["access_token"] = access
-    if let t = resp["id_token"] as? String { newTokens["id_token"] = t }
-    if let r = resp["refresh_token"] as? String { newTokens["refresh_token"] = r }
-    updated["tokens"] = newTokens
-    updated["last_refresh"] = ISO8601DateFormatter().string(from: Date())
-    saveCodexAuth(updated)
-    return updated
-}
-
-private func jwtAudience(_ jwt: String) -> String? {
-    let parts = jwt.split(separator: ".")
-    guard parts.count > 1 else { return nil }
-    var b64 = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-    while b64.count % 4 != 0 { b64 += "=" }
-    guard let payload = try? JSONSerialization.jsonObject(with: Data(base64Encoded: b64) ?? Data()) as? [String: Any] else { return nil }
-    return (payload["aud"] as? [String])?.first ?? payload["aud"] as? String
-}
-
-// MARK: - Devin credentials (IDE secret storage)
-//
-// The Devin desktop app is a VS Code fork: extension secrets live in
-// ~/Library/Application Support/Devin/User/globalStorage/state.vscdb under
-// "secret://{...}" keys, each value a JSON {"type":"Buffer","data":[v,1,0,...]}
-// blob — "v10" prefix + AES-128-CBC ciphertext. The key is PBKDF2-SHA1 of the
-// "Devin Safe Storage" Keychain password (Chromium os_crypt convention).
-
-private let devinDBPath = NSHomeDirectory() +
-    "/Library/Application Support/Devin/User/globalStorage/state.vscdb"
-private let SQLITE_TRANSIENT_PTR = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-private func pbkdf2SHA1(password: String, salt: String, iterations: UInt32, keyLen: Int) -> Data? {
-    var out = [UInt8](repeating: 0, count: keyLen)
-    let ok = password.withCString { pw in salt.withCString { s in
-        CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), pw, strlen(pw), s, strlen(s),
-                             CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), iterations,
-                             &out, keyLen)
-    }}
-    return ok == kCCSuccess ? Data(out) : nil
-}
-
-private func aes128CBCDecrypt(key: Data, ciphertext: Data) -> Data? {
-    var outLen = 0
-    var out = [UInt8](repeating: 0, count: ciphertext.count + kCCBlockSizeAES128)
-    var iv = [UInt8](repeating: 0x20, count: kCCBlockSizeAES128) // 16 spaces, per os_crypt
-    let ok = key.withUnsafeBytes { k in ciphertext.withUnsafeBytes { c in
-        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
-                CCOptions(kCCOptionPKCS7Padding),
-                k.baseAddress, k.count, &iv, c.baseAddress, c.count, &out, out.count, &outLen)
-    }}
-    return ok == kCCSuccess ? Data(out.prefix(outLen)) : nil
-}
-
-private func devinSecret(_ secretKey: String) throws -> String {
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(devinDBPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-        throw UsageError.noCredentials("Devin IDE storage not found — sign in to the Devin app first")
-    }
-    defer { sqlite3_close(db) }
-    var stmt: OpaquePointer?
-    let key = "secret://{\"extensionId\":\"codeium.windsurf\",\"key\":\"\(secretKey)\"}"
-    guard sqlite3_prepare_v2(db, "SELECT value FROM ItemTable WHERE key = ?", -1, &stmt, nil) == SQLITE_OK else {
-        throw UsageError.noCredentials("Devin storage unreadable")
-    }
-    defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT_PTR)
-    guard sqlite3_step(stmt) == SQLITE_ROW,
-          let cStr = sqlite3_column_text(stmt, 0) else {
-        throw UsageError.noCredentials("Devin session not found — sign in to the Devin app first")
-    }
-    let blobJSON = String(cString: cStr)
-    guard let bytes = (jsonDict(Data(blobJSON.utf8))["data"] as? [Any])?
-            .compactMap({ ($0 as? NSNumber)?.uint8Value }),
-          bytes.count > 4, bytes[0] == UInt8(ascii: "v") else {
-        throw UsageError.noCredentials("Devin session format unrecognized")
-    }
-    let (status, pw) = runProcess("/usr/bin/security",
-        ["find-generic-password", "-s", "Devin Safe Storage", "-a", "Devin Key", "-w"])
-    guard status == 0, !pw.isEmpty else {
-        throw UsageError.noCredentials("Devin Safe Storage key unavailable — allow access if macOS asks")
-    }
-    guard let keyData = pbkdf2SHA1(password: pw.trimmingCharacters(in: .whitespacesAndNewlines),
-                                   salt: "saltysalt", iterations: 1003, keyLen: 16),
-          let plain = aes128CBCDecrypt(key: keyData, ciphertext: Data(bytes.dropFirst(3))),
-          let str = String(data: plain, encoding: .utf8) else {
-        throw UsageError.noCredentials("Could not decrypt Devin session")
-    }
-    return str
-}
-
-private struct DevinCredential {
-    var accessToken: String
-    var apiServerURL: String
+    return url
 }
 
 // How much of a transcript the turn trackers read the first time they see it.
@@ -578,16 +387,6 @@ private func codexIDEHasActiveTask() -> Bool {
     return false
 }
 
-private func loadDevinCredential() throws -> DevinCredential {
-    let sessions = try devinSecret("windsurf_auth.sessions")
-    let server = (try? devinSecret("windsurf_auth.apiServerUrl")) ?? "https://server.codeium.com"
-    guard let arr = try? JSONSerialization.jsonObject(with: Data(sessions.utf8)) as? [[String: Any]],
-          let token = arr.first?["accessToken"] as? String, !token.isEmpty else {
-        throw UsageError.noCredentials("No Devin session — sign in to the Devin app first")
-    }
-    return DevinCredential(accessToken: token, apiServerURL: server)
-}
-
 // MARK: - Usage fetches
 
 enum UsageService {
@@ -630,198 +429,146 @@ enum UsageService {
         return (c, x, d, devinTurnTracker.lastActivity())
     }
 
-    // /api/oauth/usage is aggressively rate-limited (429 + Retry-After).
-    // Keep last-good data and back off instead of blanking the UI.
-    private static var claudeCache: ProviderUsage? = nil
-    private static var claudeBlockedUntil: Date = .distantPast
-    // Retry-After is short but the limit outlasts it — polling every 30s
-    // keeps the endpoint angry. Back off 1 → 2 → 4 … 15 min on repeat 429s.
-    private static var claude429Streak = 0
-
-    // Plan label ("Max", "Pro", "Team") from the same keychain blob — free,
-    // no extra call. subscriptionType comes first; rateLimitTier strings like
-    // "default_claude_max_20x" are normalized to the plan word.
-    private static var claudePlan: String? = nil
-    private static func displayPlanName(_ raw: String?) -> String? {
-        guard let raw, !raw.isEmpty else { return nil }
-        let lower = raw.lowercased()
-        if lower.contains("enterprise") { return "Enterprise" }
-        if lower.contains("team") { return "Team" }
-        if lower.contains("business") { return "Business" }
-        if lower.contains("max") { return "Max" }
-        if lower.contains("plus") { return "Plus" }
-        if lower.contains("pro") { return "Pro" }
-        if lower.contains("free") { return "Free" }
-        return raw.replacingOccurrences(of: "_", with: " ").capitalized
+    // Claude usage is push-only: Claude Code's documented statusLine input
+    // carries rate_limits after real Claude work. MeowBar deliberately does
+    // not read Claude's Keychain item or call its undocumented OAuth usage
+    // endpoint. `auth status` is the CLI's own read-only account check and
+    // also supplies the plan label; account identity fields are discarded.
+    private struct ClaudeAuthState {
+        var installed = false
+        var loggedIn: Bool? = nil
+        var method: String? = nil
+        var provider: String? = nil
+        var apiKeySource: String? = nil
+        var plan: String? = nil
     }
 
-    private static func claudePlanName() -> String? {
-        if claudePlan == nil {
-            if let (cred, _) = try? loadClaudeCredentials(),
-               let oauth = cred["claudeAiOauth"] as? [String: Any] {
-                let raw = (oauth["subscriptionType"] as? String)
-                    ?? (oauth["rateLimitTier"] as? String)
-                claudePlan = displayPlanName(raw)
+    private static var claudeAuthProbe: (state: ClaudeAuthState, at: Date)?
+
+    private static func probeClaudeAuth(force: Bool = false) -> ClaudeAuthState {
+        if !force, let probe = claudeAuthProbe,
+           Date().timeIntervalSince(probe.at) < 300 { return probe.state }
+        var state = ClaudeAuthState()
+        if let bin = cliPath("claude") {
+            state.installed = true
+            // Current Claude Code emits JSON by default (`--text` is the
+            // human format). Older builds needed --json; use that only as a
+            // compatibility fallback when the documented form did not parse.
+            var (_, out) = runProcess(bin, ["auth", "status"], timeout: 15,
+                                      cliPathEnvironment: true)
+            var st = jsonDict(Data(out.utf8))
+            if st.isEmpty {
+                (_, out) = runProcess(bin, ["auth", "status", "--json"], timeout: 15,
+                                      cliPathEnvironment: true)
+                st = jsonDict(Data(out.utf8))
+            }
+            if !st.isEmpty {
+                state.loggedIn = st["loggedIn"] as? Bool
+                state.method = st["authMethod"] as? String
+                state.provider = st["apiProvider"] as? String
+                state.apiKeySource = st["apiKeySource"] as? String
+                state.plan = PlanNames.display(st["subscriptionType"] as? String)
             }
         }
-        return claudePlan
+        claudeAuthProbe = (state, Date())
+        return state
     }
 
-    // `claude auth status --json` result: catches signed-out and metered
-    // (non-subscription) billing before the Keychain dance. nil method =
-    // unknown (CLI absent) — don't gate anything on it. A signed-out state is
-    // re-probed at most every 5 min so the error clears on its own after the
-    // user signs back in.
-    private static var claudeAuthMethod: String??
-    private static var claudeLoggedIn = true
-    private static var claudeProbeBlockedUntil = Date.distantPast
-
-    private static func claudePrecheck() throws {
-        if claudeAuthMethod == nil || (!claudeLoggedIn && Date() >= claudeProbeBlockedUntil) {
-            var method: String? = nil
-            if let bin = cliPath("claude") {
-                let (rc, out) = runProcess(bin, ["auth", "status", "--json"], timeout: 15)
-                if rc == 0, let st = jsonDict(Data(out.utf8)) as [String: Any]? {
-                    claudeLoggedIn = st["loggedIn"] as? Bool ?? true
-                    method = st["authMethod"] as? String
-                }
-            }
-            claudeAuthMethod = method
-            if !claudeLoggedIn { claudeProbeBlockedUntil = Date().addingTimeInterval(300) }
+    private static func applyClaudeAuthProblem(_ state: ClaudeAuthState, to u: inout ProviderUsage) -> Bool {
+        if !state.installed {
+            u.error = "Claude Code isn't installed on this Mac"
+            return true
         }
-        if !claudeLoggedIn {
-            throw UsageError.actionable(
-                "Claude Code isn't signed in", .runInTerminal("claude auth login"))
+        if state.loggedIn == false {
+            u.error = "Claude Code isn't signed in"
+            u.action = .runInTerminal("claude auth login")
+            return true
         }
-        let metered = ["apiKey", "api", "console", "bedrock", "vertex"]
-        if let m = claudeAuthMethod ?? nil, metered.contains(m) {
-            throw UsageError.actionable(
-                "Claude Code is signed in with \(m) billing, which has no plan limits to show", nil)
+        if ClaudeAuthClassifier.metered(method: state.method,
+                                        provider: state.provider,
+                                        apiKeySource: state.apiKeySource) {
+            u.error = "Claude Code is signed in with metered billing, which has no plan limits to show"
+            return true
         }
+        return false
     }
 
-    static func fetchClaude() async -> ProviderUsage {
-        if var cached = claudeCache, Date() < claudeBlockedUntil {
-            cached.note = cached.note ?? claudePlanName()
-            cached.isStale = true
-            return cached
-        }
+    static func fetchClaude(force: Bool = false) async -> ProviderUsage {
         var u = ProviderUsage(name: "Claude")
-        // The plan comes from local credentials and remains useful even when
-        // the usage endpoint is temporarily rate-limited or unavailable.
-        u.note = claudePlanName()
-        // Bridge installed → Claude Code pushes fresh numbers on every render;
-        // no API polling at all (this is what kills the 429s). Snapshot wins.
-        // A snapshot that never arrives means the status line never renders —
-        // editor panels (VS Code & friends) run claude headless, so Always
-        // fresh only fires in the terminal app. Say so instead of falling
-        // through to OAuth silently.
-        var bridgeSilent = false
+        let auth = probeClaudeAuth(force: force)
+        u.note = auth.plan
+
         if StatuslineBridge.isInstalled {
-            if let bridged = claudeFromSnapshot() { return bridged }
+            if var bridged = ClaudeSnapshotParser.usage(from: StatuslineBridge.snapshot() ?? [:]) {
+                bridged.note = bridged.note ?? auth.plan
+                return bridged
+            }
             if StatuslineBridge.isBroken {
-                u.error = "Status line tracking points at a missing helper — toggle it off/on in Settings"
+                u.error = "The Claude status line points at a missing helper — repair it in Settings"
+                u.action = .installStatusline
                 return u
             }
-            bridgeSilent = StatuslineBridge.snapshot() == nil
-            // bridge on, nothing pushed yet → fall through to OAuth meanwhile
-        }
-        do {
-            try claudePrecheck()
-            var token = try await claudeAccessToken()
-            var tried = 0
-            while true {
-                let (status, data, hdrs) = try await httpRequest(
-                    "https://api.anthropic.com/api/oauth/usage",
-                    headers: ["Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20"])
-                let json = jsonDict(data)
-                if status == 429 {
-                    let backoff = min(900, 60 * pow(2, Double(claude429Streak)))
-                    let wait = max(Double(hdrs["retry-after"] ?? "") ?? 0, backoff)
-                    claude429Streak += 1
-                    claudeBlockedUntil = Date().addingTimeInterval(wait)
-                    if var cached = claudeCache { cached.isStale = true; return cached }
-                    throw UsageError.actionable(
-                        "Anthropic is rate-limiting usage checks — retrying \(Notifier.countdown(to: claudeBlockedUntil))", nil)
-                }
-                if status == 200 { claude429Streak = 0 }
-                if (status == 401 || status == 403) && tried == 0 && reviveClaudeToken() {
-                    // Claude Code renewed itself — reload and retry once.
-                    tried += 1
-                    token = try await claudeAccessToken()
-                    continue
-                }
-                guard status == 200 else {
-                    if status == 401 || status == 403 {
-                        throw UsageError.http(status, "Claude session rejected — open `claude` once to sign in again")
-                    }
-                    throw UsageError.http(status, "Claude usage unavailable")
-                }
-                u.session = claudeWindow(json, keys: ["five_hour", "fiveHour", "session", "session_5h"], seconds: 18000)
-                u.weekly = claudeWindow(json, keys: ["seven_day", "sevenDay", "weekly", "week"], seconds: 604800)
-                u.extras = claudeExtras(json)
-                claudeCache = u
-                break
-            }
-        } catch {
-            u.error = error.localizedDescription
-            u.action = (error as? UsageError)?.action
-            if u.action == nil, let ue = error as? UsageError {
-                switch ue {
-                case .refreshFailed, .noCredentials: u.action = .renewClaude
-                case .http(let code, _) where code == 401 || code == 403: u.action = .renewClaude
-                default: break
-                }
-            }
-        }
-        // OAuth carried this fetch while the bridge stays silent — flag it so
-        // the user learns why Always fresh isn't delivering (no action needed;
-        // informational, not a failure).
-        if bridgeSilent, u.error == nil, u.hasData {
+            if applyClaudeAuthProblem(auth, to: &u) { return u }
             u.error = "Always fresh is on but nothing has pushed yet — the status line only runs in terminal `claude`, not in editor panels"
+            return u
         }
+
+        if applyClaudeAuthProblem(auth, to: &u) { return u }
+        u.error = "Claude usage needs Always fresh: Claude Code sends rate limits through its own status line after each message"
+        u.action = .installStatusline
         return u
     }
 
-    static func fetchCodex() async -> ProviderUsage {
-        // Preferred path: `codex app-server` — the CLI's own JSON-RPC surface
-        // (read-only; nothing written to ~/.codex). Falls back to the
-        // wham/usage HTTP endpoint when the binary is missing or won't talk.
+    // Codex uses the CLI's documented `app-server` JSON-RPC surface. It is
+    // read-only: no auth.json reads, no token refresh and no credential writes.
+    private static var codexCache: ProviderUsage? = nil
+    private static var codexBackoff = BackoffPolicy()
+
+    private static func backedOffUsage(name: String, cache: ProviderUsage?,
+                                       backoff: BackoffPolicy) -> ProviderUsage? {
+        guard !backoff.canAttempt() else { return nil }
+        if var cached = cache {
+            cached.isStale = true
+            return cached
+        }
+        var u = ProviderUsage(name: name)
+        u.error = "\(name) is backing off after repeated failures — retrying \(Notifier.countdown(to: backoff.nextAttempt))"
+        return u
+    }
+
+    static func fetchCodex(force: Bool = false) async -> ProviderUsage {
+        if !force, let u = backedOffUsage(name: "Codex", cache: codexCache, backoff: codexBackoff) {
+            return u
+        }
         do {
-            return try await codexViaAppServer()
+            let u = try await codexViaAppServer()
+            codexBackoff.success()
+            codexCache = u.hasData ? u : nil
+            return u
         } catch {
+            let usageError = error as? UsageError
+            // User-actionable states are configuration facts, not transient
+            // failures. Everything else backs off with jitter so a crashing
+            // app-server is not respawned every 30 seconds.
+            if usageError?.action == nil {
+                codexBackoff.failure(unit: Double.random(in: 0...1))
+                if var cached = codexCache {
+                    cached.isStale = true
+                    return cached
+                }
+            }
             var u = ProviderUsage(name: "Codex")
-            do {
-                var auth = try loadCodexAuth()
-                var tokens = auth["tokens"] as! [String: Any]
-                var (status, data, _) = try await codexUsageRequest(tokens)
-                if status == 401 || status == 403 {
-                    auth = try await refreshCodexToken(auth)
-                    tokens = auth["tokens"] as! [String: Any]
-                    (status, data, _) = try await codexUsageRequest(tokens)
-                }
-                guard status == 200 else { throw UsageError.http(status, "Codex usage unavailable") }
-                let rl = jsonDict(data)["rate_limit"] as? [String: Any] ?? [:]
-                u.session = codexWindow(rl["primary_window"])
-                u.weekly = codexWindow(rl["secondary_window"])
-            } catch let inner as UsageError {
-                if cliPath("codex") == nil, inner.localizedDescription.contains("No Codex credentials") {
-                    u.error = "Codex isn't installed on this Mac"
-                    u.action = .runInTerminal("npm install -g @openai/codex")
-                } else {
-                    u.error = inner.localizedDescription
-                    u.action = inner.action ?? codexAction(for: inner)
-                }
-            } catch { u.error = error.localizedDescription }
+            u.error = SecretRedactor.redact(error.localizedDescription)
+            u.action = usageError?.action
             return u
         }
     }
 
-    // app-server returns richer data than the HTTP endpoint: auth method
+    // app-server returns richer data than the old HTTP endpoint: auth method
     // (chatgpt vs api-key), planType, per-limit maps, credit info.
     private static func codexViaAppServer() async throws -> ProviderUsage {
         guard let bin = cliPath("codex") else {
-            throw UsageError.noCredentials("Codex isn't installed on this Mac")
+            throw UsageError.actionable("Codex isn't installed on this Mac", nil)
         }
         let rpc = try await Task.detached(priority: .utility) { () throws -> [Int: [String: Any]] in
             try CodexRPC.run(binary: bin)
@@ -837,16 +584,22 @@ enum UsageService {
                 u.fetchedAt = Date()
                 return u
             }
-            throw UsageError.actionable(errMsg, nil)
+            throw UsageError.actionable(SecretRedactor.redact(errMsg), nil)
         }
         guard let acctRes = rpc[2]?["result"] as? [String: Any],
               let rlRes = rpc[3]?["result"] as? [String: Any] else {
-            throw UsageError.actionable("Codex didn't answer — retrying", nil)
+            throw UsageError.http(0, "Codex didn't answer")
         }
         let account = acctRes["account"] as? [String: Any]
-        if let account,
-           (account["type"] as? String) == "apiKey" {
-            u.error = "Codex is signed in with an API key, which has no plan limits — sign in with ChatGPT to see them"
+        if let account, let type = account["type"] as? String, type != "chatgpt" {
+            let mode: String
+            switch type {
+            case "apiKey": mode = "an API key"
+            case "amazonBedrock": mode = "Amazon Bedrock"
+            case "gcp": mode = "Google Cloud Vertex AI"
+            default: mode = "a non-ChatGPT sign-in"
+            }
+            u.error = "Codex is signed in with \(mode), which has no ChatGPT plan limits to show"
             u.action = .runInTerminal("codex login")
             return u
         }
@@ -858,141 +611,83 @@ enum UsageService {
                 return u
             }
         }
-        let rl = rlRes["rateLimits"] as? [String: Any] ?? [:]
-        u.session = appServerWindow(rl["primary"])
-        u.weekly = appServerWindow(rl["secondary"])
-        let credits = rl["credits"] as? [String: Any] ?? [:]
-        let plan = displayPlanName((rl["planType"] as? String) ?? (account?["planType"] as? String))
-        if credits["unlimited"] as? Bool == true {
-            u.note = plan ?? "Plan"
-            u.noteAccent = "unlimited"
-        } else {
-            u.note = plan
-        }
+        u = CodexUsageParser.usage(accountResult: acctRes, rateLimitResult: rlRes)
         if !u.hasData { u.error = "Codex hasn't reported any limits yet — they appear after you first use Codex" }
         return u
     }
 
-    private static func codexAction(for e: UsageError) -> ProviderAction? {
-        switch e {
-        case .noCredentials, .refreshFailed: return .runInTerminal("codex login")
-        case .http, .actionable: return nil
-        }
-    }
-
-    private static func appServerWindow(_ any: Any?) -> UsageWindow? {
-        guard let w = any as? [String: Any] else { return nil }
-        var win = UsageWindow()
-        win.usedPercent = (w["usedPercent"] as? Double) ?? (w["usedPercent"] as? Int).map(Double.init) ?? 0
-        if let mins = (w["windowDurationMins"] as? Double) ?? (w["windowDurationMins"] as? Int).map(Double.init) {
-            win.windowSeconds = mins * 60
-        }
-        if let ts = (w["resetsAt"] as? Double) ?? (w["resetsAt"] as? Int).map(Double.init) {
-            win.resetsAt = Date(timeIntervalSince1970: ts)
-        }
-        return win
-    }
-
-    private static func codexUsageRequest(_ tokens: [String: Any]) async throws -> (Int, Data, [String: String]) {
-        try await httpRequest(
-            "https://chatgpt.com/backend-api/wham/usage",
-            headers: [
-                "Authorization": "Bearer \(tokens["access_token"] as? String ?? "")",
-                "ChatGPT-Account-Id": tokens["account_id"] as? String ?? "",
-                "User-Agent": "codex-cli",
-            ])
-    }
-
-    // Devin quota: daily + weekly "remaining %" from GetUserStatus (Connect-RPC
-    // JSON). The IDE's stored session token authenticates via metadata.api_key.
-    // Caches the decrypted credential + last-good usage so transient failures
-    // don't flicker the UI, and so decryption isn't repeated every poll.
-    private static var devinCredCache: DevinCredential? = nil
+    // Devin quota: daily + weekly remaining percentages from the Connect-RPC
+    // endpoint the Devin CLI itself uses. The endpoint is not yet documented
+    // as a stable public interface, so this integration is deliberately
+    // read-only, redirect-free and conservative about backoff. The documented
+    // CLI credentials file is re-read for each refresh rather than keeping a
+    // long-lived token copy in MeowBar memory.
     private static var devinCache: ProviderUsage? = nil
-    // Credential failures (missing storage, denied Keychain prompt) must not
-    // retrigger a `security` dialog every 30s — back off for 30 min.
-    private static var devinCredBlockedUntil: Date = .distantPast
+    private static var devinBackoff = BackoffPolicy()
 
-    static func fetchDevin() async -> ProviderUsage {
+    static func fetchDevin(force: Bool = false) async -> ProviderUsage {
+        if !force, let u = backedOffUsage(name: "Devin", cache: devinCache, backoff: devinBackoff) {
+            return u
+        }
         do {
-            let cred: DevinCredential
-            if let cached = devinCredCache {
-                cred = cached
-            } else {
-                if Date() < devinCredBlockedUntil {
-                    return devinCache ?? ProviderUsage(name: "Devin")
-                }
-                cred = try loadDevinCredential()
-                devinCredCache = cred
-            }
+            let cred = try loadDevinCredential()
+            let endpoint = try devinStatusEndpoint(cred)
+            let version = UpdateCheck.currentVersion
             let (status, data, _) = try await httpRequest(
-                cred.apiServerURL + "/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+                endpoint,
                 method: "POST",
                 headers: ["Connect-Protocol-Version": "1"],
                 jsonBody: ["metadata": [
-                    "api_key": cred.accessToken,
-                    "ide_name": "windsurf", "ide_version": "3.10.67",
-                    "extension_name": "windsurf", "extension_version": "3.10.67",
-                    "locale": "en", "os_name": "macos", "os_arch": "arm64",
+                    "apiKey": cred.accessToken,
+                    "ideName": "meowbar", "ideVersion": version,
+                    "extensionName": "meowbar", "extensionVersion": version,
+                    "locale": "en", "osName": "macos", "osArch": "arm64",
                 ]])
-            let err = jsonDict(data)
-            if status == 401 || status == 403 || (err["code"] as? String == "unauthenticated") {
-                devinCredCache = nil // token rotated/expired — re-read next poll
-                throw UsageError.http(status, "Devin session rejected — sign in to the Devin app again")
+            let json = jsonDict(data)
+            if status == 401 || status == 403 || (json["code"] as? String == "unauthenticated") {
+                // A rejected token is user-actionable, but retrying it every
+                // 30s is still pointless. Back off; a manual refresh bypasses.
+                devinBackoff.failure(now: Date(), base: 300, maximum: 1800,
+                                     unit: Double.random(in: 0...1))
+                throw UsageError.actionable(
+                    "Devin session rejected — sign in again with `devin auth login`",
+                    .runInTerminal("devin auth login"))
             }
-            guard status == 200, let plan = (err["userStatus"] as? [String: Any])?["planStatus"] as? [String: Any] else {
+            guard status == 200 else {
                 throw UsageError.http(status, "Devin usage unavailable")
             }
-            var u = ProviderUsage(name: "Devin")
-            let planInfo = plan["planInfo"] as? [String: Any] ?? [:]
-            let planName = planInfo["planName"] as? String
-            // -1 = unmetered plan (Devin Pro reports quota pinned at 100 always).
-            let monthly = (planInfo["monthlyPromptCredits"] as? Int)
-                ?? (planInfo["monthlyPromptCredits"] as? String).flatMap(Int.init)
-            if monthly == -1 {
-                u.note = planName ?? "Plan"
-                u.noteAccent = "unlimited"
-            } else {
-                func quota(_ remKey: String, _ resetKey: String, _ secs: TimeInterval) -> UsageWindow? {
-                    guard let rem = plan[remKey] as? Double ?? (plan[remKey] as? Int).map(Double.init)
-                            ?? (plan[remKey] as? String).flatMap(Double.init) else { return nil }
-                    var w = UsageWindow(usedPercent: max(0, 100 - rem), windowSeconds: secs)
-                    if let ts = plan[resetKey] as? Double ?? (plan[resetKey] as? String).flatMap(Double.init) {
-                        w.resetsAt = Date(timeIntervalSince1970: ts)
-                    }
-                    return w
-                }
-                u.session = quota("dailyQuotaRemainingPercent", "dailyQuotaResetAtUnix", 86400)
-                u.weekly = quota("weeklyQuotaRemainingPercent", "weeklyQuotaResetAtUnix", 604800)
-                if !u.hasData { u.error = "Devin: this plan reports no quota data" }
-            }
-            if u.isVisible { devinCache = u }
-            return devinCache ?? u
+            let u = DevinUsageParser.usage(userStatus: json)
+            // A syntactically valid answer is a successful sync even when the
+            // plan simply has no quota windows to show.
+            devinBackoff.success()
+            devinCache = u.hasData ? u : nil
+            return u
         } catch {
-            if case UsageError.noCredentials = error {
-                devinCredBlockedUntil = Date().addingTimeInterval(30 * 60)
+            let usageError = error as? UsageError
+            if usageError?.action == nil {
+                devinBackoff.failure(unit: Double.random(in: 0...1))
+                if var cached = devinCache {
+                    cached.isStale = true
+                    return cached
+                }
             }
-            if let cached = devinCache { return cached }
             var u = ProviderUsage(name: "Devin")
-            u.error = error.localizedDescription
-            u.action = (error as? UsageError)?.action
-            if u.action == nil, case .http(let code, _) = error as? UsageError,
-               code == 401 || code == 403 {
-                u.action = .openApp("Devin")
-            }
+            u.error = SecretRedactor.redact(error.localizedDescription)
+            u.action = usageError?.action
             return u
         }
     }
 
-    // Popover action buttons. renewClaude bypasses the revive backoff (it's
-    // user-triggered); runInTerminal opens Terminal with the command visible.
+    // Popover action buttons. runInTerminal opens Terminal with the command
+    // visible; the user chose the action explicitly from the error card.
     static func perform(_ action: ProviderAction) {
         switch action {
-        case .renewClaude:
-            claudeReviveBlockedUntil = .distantPast
-            _ = reviveClaudeToken()
+        case .installStatusline:
+            try? StatuslineBridge.install()
         case .runInTerminal(let cmd):
-            let safe = cmd.replacingOccurrences(of: "\"", with: "\\\"")
+            let safe = cmd
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
             let src = """
                 tell application "Terminal" to activate
                 tell application "Terminal" to do script "\(safe)"
@@ -1004,112 +699,7 @@ enum UsageService {
         }
     }
 
-    // Anthropic returns fractional seconds ("...22:59:59.843964+00:00"), which
-    // the plain .withInternetDateTime options reject — try with, then without.
-    private static func parseISO8601(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
-    }
 
-    // Statusline snapshot → ProviderUsage. nil = nothing usable pushed yet
-    // (Claude Code hasn't rendered since install, or no rate_limits yet).
-    private static func claudeFromSnapshot() -> ProviderUsage? {
-        guard let snap = StatuslineBridge.snapshot(),
-              let windows = snap["windows"] as? [String: Any] else { return nil }
-        var u = ProviderUsage(name: "Claude")
-        u.session = snapshotWindow(windows["five_hour"], seconds: 18000)
-        u.weekly = snapshotWindow(windows["seven_day"], seconds: 604800)
-        // The helper stores every rate_limits key verbatim — per-model caps
-        // (seven_day_sonnet & co.) land here without another round trip.
-        var extras: [NamedWindow] = []
-        for (key, val) in windows {
-            guard let label = ExtraWindows.label(forKey: key),
-                  let w = snapshotWindow(val,
-                      seconds: ExtraWindows.windowSeconds(forKey: key) ?? 604800),
-                  w.resetsAt != nil || w.usedPercent > 0
-            else { continue }
-            extras.append(NamedWindow(label: label, window: w))
-        }
-        u.extras = extras.isEmpty ? nil : extras.sorted { $0.label < $1.label }
-        guard u.hasData else { return nil }
-        if let ts = snap["observed_at"] as? Double {
-            u.fetchedAt = Date(timeIntervalSince1970: ts)
-        }
-        // Stale checks → fall back to the API:
-        //  • a reset boundary already crossed (data predates a rollover)
-        //  • snapshot older than 6h — if the statusline isn't rendering (e.g.
-        //    Claude only ever used via an IDE), the bridge must not pin stale
-        //    numbers forever
-        let now = Date()
-        if let ts = snap["observed_at"] as? Double,
-           now.timeIntervalSince1970 - ts > 6 * 3600 { return nil }
-        for w in [u.session, u.weekly].compactMap({ $0 }) {
-            if let r = w.resetsAt, r < now { return nil }
-        }
-        u.note = claudePlanName()
-        return u
-    }
-
-    private static func snapshotWindow(_ any: Any?, seconds: TimeInterval) -> UsageWindow? {
-        guard let w = any as? [String: Any] else { return nil }
-        var win = UsageWindow(windowSeconds: seconds)
-        win.usedPercent = (w["used_percentage"] as? Double)
-            ?? (w["used_percentage"] as? Int).map(Double.init) ?? 0
-        if let s = w["resets_at"] as? String { win.resetsAt = parseISO8601(s) }
-        else if let ts = w["resets_at"] as? Double {
-            win.resetsAt = Date(timeIntervalSince1970: ts > 1e12 ? ts / 1000 : ts)
-        }
-        return win
-    }
-
-    // Per-model and ancillary windows (seven_day_sonnet, seven_day_opus,
-    // seven_day_oauth_apps, …): the API returns them next to the base pair.
-    // Label and span come from the key suffix. A dict with neither a percent
-    // nor a reset (e.g. seven_day_breakdown's sub-structure) is skipped.
-    private static func claudeExtras(_ json: [String: Any]) -> [NamedWindow]? {
-        var out: [NamedWindow] = []
-        for (key, val) in json {
-            guard let label = ExtraWindows.label(forKey: key),
-                  let w = claudeWindow([key: val], keys: [key],
-                      seconds: ExtraWindows.windowSeconds(forKey: key) ?? 604800),
-                  w.resetsAt != nil || w.usedPercent > 0
-            else { continue }
-            out.append(NamedWindow(label: label, window: w))
-        }
-        return out.isEmpty ? nil : out.sorted { $0.label < $1.label }
-    }
-
-    private static func claudeWindow(_ json: [String: Any], keys: [String], seconds: TimeInterval) -> UsageWindow? {
-        for k in keys {
-            if let w = json[k] as? [String: Any] {
-                var win = UsageWindow(windowSeconds: seconds)
-                if let p = w["utilization"] as? Double { win.usedPercent = p }
-                else if let p = w["utilization"] as? Int { win.usedPercent = Double(p) }
-                else if let p = w["used_percent"] as? Double { win.usedPercent = p }
-                for rk in ["resets_at", "reset_at"] {
-                    if let s = w[rk] as? String {
-                        win.resetsAt = Self.parseISO8601(s)
-                    } else if let ts = w[rk] as? Double {
-                        win.resetsAt = Date(timeIntervalSince1970: ts > 1e12 ? ts / 1000 : ts)
-                    }
-                }
-                return win
-            }
-        }
-        return nil
-    }
-
-    private static func codexWindow(_ any: Any?) -> UsageWindow? {
-        guard let w = any as? [String: Any] else { return nil }
-        var win = UsageWindow()
-        win.usedPercent = (w["used_percent"] as? Double) ?? (w["used_percent"] as? Int).map(Double.init) ?? 0
-        win.windowSeconds = (w["limit_window_seconds"] as? Double) ?? (w["limit_window_seconds"] as? Int).map(Double.init)
-        if let ts = w["reset_at"] as? Double { win.resetsAt = Date(timeIntervalSince1970: ts) }
-        return win
-    }
 }
 
 // MARK: - Notifications
@@ -1133,11 +723,12 @@ enum Notifier {
         // First launch: defaults register as true
         let on = { d.object(forKey: $0) == nil ? true : d.bool(forKey: $0) }
         let nudgeNow = !d.bool(forKey: "meowbar.nudgeOnlyActive") || active
+        let now = Date()
         var wins: [(String, UsageWindow)] =
             [("session", u.session), ("weekly", u.weekly)].compactMap {
                 pair in pair.1.map { (pair.0, $0) } }
         for e in u.extras ?? [] { wins.append((e.label.lowercased(), e.window)) }
-        let now = Date()
+        wins = wins.filter { !$0.1.isUnknown(now: now) }
         for (label, w) in wins {
             let key = "\(u.name) \(label)"
             if let reset = w.resetsAt {
@@ -1228,13 +819,133 @@ enum StatuslineBridge {
     static let helperPath = supportDir + "/meowbar-statusline"
     static let snapshotPath = supportDir + "/claude-statusline.json"
     static let originalPath = supportDir + "/original-statusline.json"
-    static let backupPath = supportDir + "/settings-backup.json"
     static let claudeSettingsPath = NSHomeDirectory() + "/.claude/settings.json"
 
+    // `.claude/settings.json` is sometimes itself a dotfiles symlink. Resolve it
+    // deliberately so the atomic replace updates the target and leaves the
+    // user's symlink intact. App-owned files below never follow symlinks.
+    private static var resolvedSettingsPath: String {
+        URL(fileURLWithPath: claudeSettingsPath).resolvingSymlinksInPath().path
+    }
+
+    private struct SettingsDocument {
+        var settings: [String: Any]
+        var originalData: Data?
+        var path: String
+        var mode: mode_t
+    }
+
+    private static func loadSettings() throws -> SettingsDocument {
+        let path = resolvedSettingsPath
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return SettingsDocument(settings: [:], originalData: nil, path: path, mode: 0o600)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw UsageError.actionable("Claude Code's settings.json is not a regular file", nil)
+        }
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let settings = obj as? [String: Any] else {
+            throw UsageError.actionable("Can't read Claude Code's settings.json", nil)
+        }
+        return SettingsDocument(settings: settings, originalData: data,
+                                path: path, mode: st.st_mode & 0o777)
+    }
+
+    // Best-effort edit-conflict detection: if Claude Code or the user changed
+    // settings while we prepared ours, do not silently overwrite their edit.
+    // The final rename is atomic, although no filesystem CAS exists on macOS.
+    private static func ensureUnchanged(_ doc: SettingsDocument) throws {
+        let current = FileManager.default.contents(atPath: doc.path)
+        if current != doc.originalData {
+            throw UsageError.actionable("Claude Code's settings changed while MeowBar was updating them — try again", nil)
+        }
+    }
+
+    private static func writeSettings(_ settings: [String: Any], doc: SettingsDocument) throws {
+        let dir = (doc.path as NSString).deletingLastPathComponent
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir) {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            _ = chmod(dir, 0o700)
+        }
+        let out = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted])
+        guard SecureFileStore.writeAtomic(out, to: doc.path, mode: doc.mode, prepareParent: false) else {
+            throw UsageError.actionable("Couldn't update Claude Code's settings.json", nil)
+        }
+    }
+
+    private static func removeFileIfPresent(_ path: String) throws {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        let kind = st.st_mode & S_IFMT
+        guard kind == S_IFREG || kind == S_IFLNK else {
+            throw UsageError.actionable("Refusing to remove non-file at \(path)", nil)
+        }
+        guard unlink(path) == 0 else {
+            throw UsageError.actionable("Couldn't remove \(path)", nil)
+        }
+    }
+
+    // Exact pre-edit copies are small and owner-only. They are recovery data,
+    // not diagnostics; keep only the newest few so old settings do not pile up.
+    private static func backupBeforeMutation(_ data: Data?, reason: String) {
+        guard let data else { return }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let path = supportDir + "/settings-backup-\(df.string(from: Date()))-\(reason).json"
+        _ = SecureFileStore.writeAtomic(data, to: path)
+        pruneBackups()
+    }
+
+    private static func pruneBackups(keep: Int = 5) {
+        let fm = FileManager.default
+        let names = ((try? fm.contentsOfDirectory(atPath: supportDir)) ?? [])
+            .filter { $0.hasPrefix("settings-backup-") && $0.hasSuffix(".json") }
+            .sorted()
+        for name in names.dropLast(keep) {
+            try? removeFileIfPresent(supportDir + "/" + name)
+        }
+    }
+
+    // Migration/repair for files created by older MeowBar builds: no world-
+    // readable cache, backup, snapshot or copied settings, and no symlinked
+    // app-owned data. The helper must stay executable.
+    static func secureLocalFiles() {
+        _ = SecureFileStore.prepareDirectory(supportDir)
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: supportDir)) ?? [] {
+            let path = supportDir + "/" + name
+            if name == "meowbar-statusline" {
+                _ = SecureFileStore.secureFile(path, mode: 0o755)
+            } else if name.hasPrefix("settings-backup") || name.hasSuffix(".json") {
+                _ = SecureFileStore.secureFile(path, mode: 0o600)
+            }
+        }
+        _ = SecureFileStore.prepareDirectory(supportDir + "/clock")
+
+        // The settings command intentionally points at this stable copy rather
+        // than a path inside the .app. Refresh that copy after an app update
+        // (and repair it if it disappeared) without touching Claude settings.
+        if isInstalled || isBroken,
+           let bundled = Bundle.main.path(forAuxiliaryExecutable: "meowbar-statusline")
+                ?? Bundle.main.path(forResource: "meowbar-statusline", ofType: nil),
+           let bytes = FileManager.default.contents(atPath: bundled),
+           FileManager.default.contents(atPath: helperPath) != bytes {
+            _ = SecureFileStore.writeAtomic(bytes, to: helperPath, mode: 0o755)
+        }
+    }
+
+    private static func settingsStatusLine(_ settings: [String: Any]) -> [String: Any]? {
+        settings["statusLine"] as? [String: Any]
+    }
+
     static var isInstalled: Bool {
-        guard let data = FileManager.default.contents(atPath: claudeSettingsPath),
-              let s = jsonDict(data) as [String: Any]?,
-              let sl = s["statusLine"] as? [String: Any],
+        guard let data = FileManager.default.contents(atPath: resolvedSettingsPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sl = settingsStatusLine(obj),
               let cmd = sl["command"] as? String else { return false }
         return cmd == helperPath
     }
@@ -1242,80 +953,79 @@ enum StatuslineBridge {
     // Status a coworker can act on: installed vs broken (settings points at a
     // missing helper — e.g. app moved/deleted while enabled).
     static var isBroken: Bool {
-        guard let data = FileManager.default.contents(atPath: claudeSettingsPath),
-              let s = jsonDict(data) as [String: Any]?,
-              let sl = s["statusLine"] as? [String: Any],
+        guard let data = FileManager.default.contents(atPath: resolvedSettingsPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sl = settingsStatusLine(obj),
               let cmd = sl["command"] as? String,
               cmd == helperPath else { return false }
         return !FileManager.default.isExecutableFile(atPath: helperPath)
     }
 
     static func install() throws {
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: supportDir, withIntermediateDirectories: true)
+        guard SecureFileStore.prepareDirectory(supportDir) else {
+            throw UsageError.actionable("MeowBar's Application Support folder is not safe to use", nil)
+        }
 
-        // 1. helper binary: copy out of the app bundle to a stable path
+        // 1. helper binary: write the bundled bytes to a stable owner-controlled
+        //    path. Never remove a directory or write through a symlink here.
         guard let bundled = Bundle.main.path(forAuxiliaryExecutable: "meowbar-statusline")
-                ?? Bundle.main.path(forResource: "meowbar-statusline", ofType: nil) else {
+                ?? Bundle.main.path(forResource: "meowbar-statusline", ofType: nil),
+              let bytes = FileManager.default.contents(atPath: bundled) else {
             throw UsageError.actionable("Bridge helper missing from the app bundle — rebuild MeowBar", nil)
         }
-        try? fm.removeItem(atPath: helperPath)
-        try fm.copyItem(atPath: bundled, toPath: helperPath)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperPath)
-
-        // 2. settings.json
-        guard let data = fm.contents(atPath: claudeSettingsPath),
-              var settings = jsonDict(data) as [String: Any]? else {
-            throw UsageError.actionable("Can't read Claude Code's settings.json", nil)
+        guard SecureFileStore.writeAtomic(bytes, to: helperPath, mode: 0o755) else {
+            throw UsageError.actionable("Couldn't install the statusline helper", nil)
         }
-        // timestamped backup — restored on uninstall if needed
-        try? fm.copyItem(atPath: claudeSettingsPath, toPath: backupPath)
 
-        // 3. preserve any existing statusLine as the chain target. Already
-        //    ours (re-install, e.g. from onboarding) → keep the stored
-        //    original untouched, or the user's own status line is lost.
-        let current = (settings["statusLine"] as? [String: Any])?["command"] as? String
-        if current == helperPath {
-            // nothing to record
-        } else if let cmd = current, !cmd.isEmpty {
-            let orig: [String: Any] = ["command": cmd]
-            if let d = try? JSONSerialization.data(withJSONObject: orig) {
-                try? d.write(to: URL(fileURLWithPath: originalPath))
+        // 2. Read the complete settings object and back it up before changing
+        //    exactly one key. Unknown keys are preserved by the dictionary copy.
+        let doc = try loadSettings()
+        let transformed = StatuslineSettings.installing(into: doc.settings, helperPath: helperPath)
+        let currentCommand = settingsStatusLine(doc.settings)?["command"] as? String
+        let alreadyInstalled = currentCommand == helperPath
+        if !alreadyInstalled { backupBeforeMutation(doc.originalData, reason: "install") }
+
+        // 3. Preserve any existing statusLine object as the chain/restore target.
+        //    On a re-install the stored original is deliberately left untouched.
+        if !alreadyInstalled {
+            if let original = transformed.original {
+                let data = try JSONSerialization.data(withJSONObject: original, options: [.prettyPrinted])
+                guard SecureFileStore.writeAtomic(data, to: originalPath) else {
+                    throw UsageError.actionable("Couldn't preserve the existing Claude status line", nil)
+                }
+            } else {
+                try removeFileIfPresent(originalPath)
             }
-        } else {
-            try? fm.removeItem(atPath: originalPath)
         }
 
-        // 4. install ours
-        settings["statusLine"] = ["type": "command", "command": helperPath]
-        let out = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted])
-        try out.write(to: URL(fileURLWithPath: claudeSettingsPath), options: .atomic)
+        // 4. Install ours. Existing auxiliary keys (for example padding) remain
+        //    in place; type/command are the only replaced fields. The object
+        //    transformation itself is unit-tested in MeowBarCore.
+        try ensureUnchanged(doc)
+        try writeSettings(transformed.settings, doc: doc)
     }
 
     static func uninstall() throws {
-        let fm = FileManager.default
-        guard let data = fm.contents(atPath: claudeSettingsPath),
-              var settings = jsonDict(data) as [String: Any]? else { return }
-        // Only touch statusLine if it's ours — never clobber someone else's.
-        if let sl = settings["statusLine"] as? [String: Any],
-           let cmd = sl["command"] as? String, cmd == helperPath {
-            if let od = fm.contents(atPath: originalPath),
-               let orig = jsonDict(od) as [String: Any]?,
-               let cmd = orig["command"] as? String {
-                settings["statusLine"] = ["type": "command", "command": cmd]
-            } else {
-                settings.removeValue(forKey: "statusLine")
-            }
-            if let out = try? JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted]) {
-                try? out.write(to: URL(fileURLWithPath: claudeSettingsPath), options: .atomic)
-            }
-        }
-        try? fm.removeItem(atPath: originalPath)
+        let doc = try loadSettings()
+        guard let current = settingsStatusLine(doc.settings),
+              current["command"] as? String == helperPath else { return }
+        backupBeforeMutation(doc.originalData, reason: "uninstall")
+
+        let original = SecureFileStore.read(atPath: originalPath)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        // Exact restoration of the pre-install object. Any edits made while
+        // the bridge was installed are preserved in the timestamped backup.
+        let settings = StatuslineSettings.uninstalling(
+            from: doc.settings, helperPath: helperPath, original: original)
+        try ensureUnchanged(doc)
+        try writeSettings(settings, doc: doc)
+        try removeFileIfPresent(originalPath)
     }
 
-    // Latest pushed snapshot, if the bridge produced one.
+    // Latest pushed snapshot, if the bridge produced one. App-owned, so the
+    // final path must be a regular file rather than a symlink.
     static func snapshot() -> [String: Any]? {
-        guard let data = FileManager.default.contents(atPath: snapshotPath) else { return nil }
+        guard let data = SecureFileStore.read(atPath: snapshotPath) else { return nil }
         return jsonDict(data)
     }
 }
@@ -1348,8 +1058,11 @@ private let meowbarSpawned = ProcessIDRegistry()
 
 extension UsageService {
     // Opens Claude's 5h window now with a one-word prompt on the cheapest
-    // model. Runs in an empty folder with user settings skipped (no hooks,
-    // plugins or MCP servers fire), no tools, and nothing saved to disk.
+    // model. Runs in an empty private folder in Claude's restricted mode:
+    // user/project/local settings and hooks are ignored, strict MCP config
+    // leaves no MCP servers, every built-in tool is disabled and nothing is
+    // saved as a resumable session. `--bare` is deliberately not used: it
+    // also skips the subscription login this prompt is meant to exercise.
     // Blocking — call off the main thread. True when Claude answered.
     static func startClaudeClock() -> Bool {
         guard let bin = cliPath("claude") else { return false }
@@ -1357,10 +1070,9 @@ extension UsageService {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["-p", "hi", "--model", "haiku", "--tools", "",
-                       "--no-session-persistence", "--setting-sources", "project",
-                       "--strict-mcp-config", "--disable-slash-commands",
-                       "--output-format", "text"]
+        p.arguments = ["-p", "hi", "--restricted", "--strict-mcp-config",
+                       "--model", "haiku", "--tools", "", "--no-session-persistence",
+                       "--disable-slash-commands", "--output-format", "text"]
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
         // GUI apps get a minimal PATH; an npm-installed `claude` needs node.
         var env = ProcessInfo.processInfo.environment
@@ -1424,9 +1136,10 @@ private enum CodexRPC {
                 if let id = j["id"] as? Int { responses[id] = j }
                 if !requested, responses[1] != nil {
                     requested = true
-                    send(["jsonrpc": "2.0", "method": "initialized", "params": [String: Any]()])
-                    send(["jsonrpc": "2.0", "id": 2, "method": "account/read", "params": [String: Any]()])
-                    send(["jsonrpc": "2.0", "id": 3, "method": "account/rateLimits/read", "params": [String: Any]()])
+                    send(["method": "initialized", "params": [String: Any]()])
+                    send(["id": 2, "method": "account/read", "params": ["refreshToken": false]])
+                    send(["id": 3, "method": "account/rateLimits/read",
+                          "params": ["excludeResetCreditDetails": true]])
                 }
             }
             if responses[2] != nil, responses[3] != nil { finished = true; done.signal() }
@@ -1439,6 +1152,8 @@ private enum CodexRPC {
             throw UsageError.noCredentials("Couldn't start Codex: \(error.localizedDescription)")
         }
         let pid = p.processIdentifier
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         meowbarSpawned.insert(pid)
         defer {
             lock.lock()
@@ -1446,11 +1161,26 @@ private enum CodexRPC {
             outPipe.fileHandleForReading.readabilityHandler = nil
             try? outPipe.fileHandleForReading.close()
             lock.unlock()
+            // EOF is the documented way for a stdio server to finish. Give it
+            // a brief grace period, then escalate so a wedged server can never
+            // become a permanent child process.
             try? stdin.close()
-            if p.isRunning { p.terminate() }
+            if p.isRunning {
+                if exited.wait(timeout: .now() + 0.4) == .timedOut {
+                    p.terminate()
+                    if exited.wait(timeout: .now() + 0.8) == .timedOut {
+                        kill(pid, SIGKILL)
+                        _ = exited.wait(timeout: .now() + 1)
+                    }
+                }
+            } else {
+                // Process termination handlers are delivered asynchronously;
+                // this reap is normally already complete.
+                _ = exited.wait(timeout: .now() + 0.2)
+            }
             meowbarSpawned.remove(pid)
         }
-        send(["jsonrpc": "2.0", "id": 1, "method": "initialize",
+        send(["id": 1, "method": "initialize",
               "params": ["clientInfo": ["name": "meowbar", "version": "1.0"]]])
 
         // Watchdog: a stuck server must never block a refresh cycle.
