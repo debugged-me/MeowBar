@@ -91,7 +91,7 @@ private func runProcess(_ launch: String, _ args: [String], timeout: TimeInterva
 // GUI apps inherit a minimal PATH, so `which` alone misses CLIs installed via
 // brew/npm/nvm/volta/asdf/mise/fnm. Search PATH plus the usual manager dirs
 // (including versioned subdirs for nvm/fnm/mise).
-private func cliPath(_ name: String) -> String? {
+func cliPath(_ name: String) -> String? {
     let home = NSHomeDirectory()
     var dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
         .split(separator: ":").map(String.init)

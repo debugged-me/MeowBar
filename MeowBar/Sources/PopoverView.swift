@@ -341,6 +341,22 @@ struct ProviderBlock: View {
         return nil
     }
 
+    private var stateDescription: String {
+        if running { return "running" }
+        if usage.action != nil { return "action required" }
+        if usage.isStale { return "showing stale data" }
+        if let error = usage.error?.lowercased() {
+            if error.contains("offline") || error.contains("network") || error.contains("connect") {
+                return "disconnected"
+            }
+            if error.contains("rate limit") || error.contains("429") || error.contains("backing off") {
+                return "rate limited"
+            }
+            return "attention needed"
+        }
+        return usage.hasData ? "idle" : "no quota data"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             // header: icon + name (› opens history) + running/stale …… plan pill
@@ -352,6 +368,7 @@ struct ProviderBlock: View {
                         .foregroundStyle(brandColor)
                         .frame(width: 22, height: 22)
                         .background(brandColor.opacity(colorScheme == .dark ? 0.17 : 0.10), in: .circle)
+                        .accessibilityHidden(true)
                 }
                 let name = Text(usage.name).font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary).lineLimit(1)
@@ -372,6 +389,9 @@ struct ProviderBlock: View {
                     }
                     .buttonStyle(.plain)
                     .help(expanded.wrappedValue ? "Hide history" : "Show the last 7 days")
+                    .accessibilityLabel("\(usage.name), \(stateDescription)")
+                    .accessibilityValue(expanded.wrappedValue ? "expanded" : "collapsed")
+                    .accessibilityHint(expanded.wrappedValue ? "Hide task timing and history" : "Show task timing and the last 7 days")
                 } else {
                     name
                 }
@@ -391,6 +411,7 @@ struct ProviderBlock: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(supportingText(colorScheme))
                         .help("Last numbers MeowBar got — it keeps retrying")
+                        .accessibilityLabel("Stale data from \(Countdown.ago(usage.fetchedAt))")
                 }
                 // Hidden while running — the running chip takes its slot, and
                 // the burn is in the dropdown anyway; keeps the plan pill uncut.
@@ -663,6 +684,8 @@ private struct Sparkline: View {
                     hover = nil
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Hourly burn over the last 24 hours. Peak hour burned \(Int((values.max() ?? 0).rounded())) percent.")
         }
     }
 }
@@ -750,6 +773,8 @@ struct WindowRow: View {
                 Spacer()
                 Text("—").font(.caption).foregroundStyle(supportingText(colorScheme))
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): no quota window reported")
         }
     }
 

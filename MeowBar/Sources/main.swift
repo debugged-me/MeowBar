@@ -155,10 +155,26 @@ final class UsageStore: ObservableObject {
             history[name] = samples
         }
         if mode == "alerts" {
-            claude.session = win(96, 0.8 * 3600, 18000)
+            // Headroom in the short window must not hide a maxed longer one:
+            // this is the blocker hierarchy case screenshots need to cover.
+            claude.session = win(14, 0.8 * 3600, 18000)
             claude.weekly = win(100, 3.7 * 86400, 604800)
             codexRunning = true
             arm("Claude", "limit reached", now: now)
+        }
+        if mode == "states" {
+            claude.session = win(74, -600, 18000)       // expired: unknown, not zero
+            claude.weekly = win(38, -3600, 604800)
+            claude.error = "Always fresh is on but nothing has pushed yet"
+            codex.session = win(61, 2.4 * 3600, 18000)
+            codex.weekly = win(33, 4.8 * 86400, 604800)
+            codex.fetchedAt = now.addingTimeInterval(-1800)
+            codex.isStale = true
+            codex.error = "Codex is backing off after repeated failures"
+            devin.note = nil
+            devin.noteAccent = nil
+            devin.error = "Devin CLI isn't signed in — sign in with `devin auth login`"
+            devin.action = .runInTerminal("devin auth login")
         }
         taskSpans = [
             TaskSpan(provider: "Claude", start: now - 5400, end: now - 3300),
@@ -725,7 +741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🐱"
-        statusItem.button?.toolTip = "Claude / Codex usage"
+        statusItem.button?.toolTip = "MeowBar usage limits"
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.target = self
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
