@@ -666,7 +666,8 @@ final class UsageStore: ObservableObject {
         func line(_ u: ProviderUsage) -> String {
             func lbl(_ w: UsageWindow?) -> String? {
                 guard let w, !w.isUnknown() else { return nil }
-                let span = (w.windowSeconds ?? 0) >= 86400 ? "1d" : "\(Int((w.windowSeconds ?? 18000) / 3600))h"
+                let seconds = w.windowSeconds ?? 18000
+                let span = seconds >= 86400 ? "\(Int((seconds / 86400).rounded()))d" : "\(Int(seconds / 3600))h"
                 return String(format: "%@ %.0f%% left", span, 100 - w.usedPercent)
             }
             var nums = [lbl(u.session), lbl(u.weekly)].compactMap { $0 }

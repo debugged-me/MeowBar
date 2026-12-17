@@ -762,10 +762,9 @@ enum Notifier {
             let prev = lastLevel[key] ?? 0
             if nudgeNow, level > prev {
                 var body = w.resetsAt.map { "Resets \(Self.countdown(to: $0))." } ?? ""
-                if level >= 90, let alt = others
-                    .compactMap({ o in o.displayLeft.map { (o.name, $0) } })
-                    .filter({ $0.1 >= 30 }).max(by: { $0.1 < $1.1 }) {
-                    body += (body.isEmpty ? "" : " ") + "\(alt.0) has \(Int(alt.1))% left."
+                if level >= 90,
+                   let alt = UsageAdvisor.bestAlternative(in: others, excluding: u.name, now: now) {
+                    body += (body.isEmpty ? "" : " ") + alt.summary + "."
                 }
                 notify("\(u.name) \(label): \(Int(w.usedPercent))% used", body: body)
             }

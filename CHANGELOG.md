@@ -24,8 +24,9 @@ publicly visible behavior.
 
 ### Reliability
 
-- Expired quota windows are now unknown rather than misleading zero/full
-  values; they do not drive pace, alerts, menu-bar percentages or history.
+- Expired or empty quota windows are now unknown rather than misleading
+  zero/full values; they do not drive pace, alerts, menu-bar percentages or
+  history.
 - Provider failures use bounded last-good data, stale labels and jittered
   exponential backoff.
 - Child-process execution now handles stdin, stdout, stderr, timeouts and
@@ -41,7 +42,9 @@ publicly visible behavior.
   disconnected, rate-limited, authentication-required and unknown states.
 - High-use states can explain the blocking quota window and a fresh alternative
   provider's remaining capacity, with explicit uncertainty and no automatic
-  routing.
+  routing. High-quota notifications apply the same strict freshness checks
+  before naming an alternative.
+- Menu-bar window labels now show the real span for multi-day windows.
 - Expanded privacy, security, architecture, contribution, issue and release
   documentation.
 

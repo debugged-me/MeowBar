@@ -1,5 +1,17 @@
 import Foundation
 
+struct ProviderAlternative: Equatable {
+    var name: String
+    var leftPercent: Double?
+    var unlimited: Bool
+
+    var priority: Double { leftPercent ?? (unlimited ? 100 : 0) }
+    var summary: String {
+        if unlimited { return "\(name) reports unlimited usage" }
+        return "\(name) has \(Int((leftPercent ?? 0).rounded()))% left"
+    }
+}
+
 // Advisory-only cross-provider guidance. It never routes work and it refuses
 // to recommend stale, erroring or unknown quota data as a safe alternative.
 enum UsageAdvisor {
@@ -10,29 +22,34 @@ enum UsageAdvisor {
             return (provider, blocker, worst)
         }
         guard let limited = constrained.max(by: { $0.worst < $1.worst }),
-              let alternative = providers
-                .filter({ $0.name != limited.provider.name })
-                .compactMap({ alternative($0, now: now) })
-                .max(by: { $0.priority < $1.priority }) else { return nil }
+              let alternative = bestAlternative(in: providers, excluding: limited.provider.name, now: now) else { return nil }
 
         let label = blockerLabel(for: limited.provider, blocker: limited.blocker)
         let limitText = limited.blocker.usedPercent >= 100
             ? "is blocked by its \(label) window"
             : "is nearing its \(label) limit"
-        return "\(limited.provider.name) \(limitText). \(alternative.text). Quota data can lag; confirm before switching."
+        return "\(limited.provider.name) \(limitText). \(alternative.summary). Quota data can lag; confirm before switching."
+    }
+
+    static func bestAlternative(in providers: [ProviderUsage], excluding name: String,
+                                now: Date = Date()) -> ProviderAlternative? {
+        providers
+            .filter { $0.name != name }
+            .compactMap { alternative($0, now: now) }
+            .max { $0.priority < $1.priority }
     }
 
     private static func alternative(_ provider: ProviderUsage,
-                                    now: Date) -> (priority: Double, text: String)? {
+                                    now: Date) -> ProviderAlternative? {
         guard !provider.isStale, provider.error == nil, provider.action == nil,
               !provider.allWindows.contains(where: { $0.isUnknown(now: now) }) else { return nil }
         if let worst = provider.worstUsed(at: now) {
             let left = max(0, 100 - worst)
             guard left >= 30 else { return nil }
-            return (left, "\(provider.name) has \(Int(left.rounded()))% left")
+            return ProviderAlternative(name: provider.name, leftPercent: left, unlimited: false)
         }
         if provider.noteAccent?.lowercased() == "unlimited" {
-            return (100, "\(provider.name) reports unlimited usage")
+            return ProviderAlternative(name: provider.name, leftPercent: nil, unlimited: true)
         }
         return nil
     }

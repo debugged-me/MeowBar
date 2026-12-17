@@ -142,7 +142,8 @@ enum ClaudeSnapshotParser {
     }
 
     static func window(_ any: Any?, seconds: TimeInterval?) -> UsageWindow? {
-        guard let w = any as? [String: Any] else { return nil }
+        guard let w = any as? [String: Any],
+              w["used_percentage"] != nil || w["resets_at"] != nil else { return nil }
         var win = UsageWindow(windowSeconds: seconds)
         win.usedPercent = min(100, max(0, ProviderParse.number(w["used_percentage"]) ?? 0))
         if let s = w["resets_at"] as? String { win.resetsAt = ProviderParse.iso8601(s) }
@@ -173,7 +174,8 @@ enum CodexUsageParser {
     }
 
     static func window(_ any: Any?) -> UsageWindow? {
-        guard let w = any as? [String: Any] else { return nil }
+        guard let w = any as? [String: Any],
+              w["usedPercent"] != nil || w["windowDurationMins"] != nil || w["resetsAt"] != nil else { return nil }
         var win = UsageWindow()
         win.usedPercent = min(100, max(0, ProviderParse.number(w["usedPercent"]) ?? 0))
         if let mins = ProviderParse.number(w["windowDurationMins"]) {

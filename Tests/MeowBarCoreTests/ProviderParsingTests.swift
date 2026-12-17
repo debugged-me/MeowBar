@@ -41,6 +41,7 @@ final class ClaudeSnapshotParserTests: XCTestCase {
         XCTAssertNil(ClaudeSnapshotParser.usage(from: [:], now: parserNow))
         XCTAssertNil(ClaudeSnapshotParser.usage(from: ["windows": [:]], now: parserNow))
         XCTAssertNil(ClaudeSnapshotParser.usage(from: ["windows": ["five_hour": "bad"]], now: parserNow))
+        XCTAssertNil(ClaudeSnapshotParser.usage(from: ["windows": ["five_hour": [:]]], now: parserNow))
     }
 
     func testExpiredWindowIsReturnedAsUnknownRatherThanZero() {
@@ -85,6 +86,11 @@ final class CodexUsageParserTests: XCTestCase {
         XCTAssertEqual(u.weekly?.windowSeconds, 604800)
         XCTAssertEqual(u.note, "Pro")
         XCTAssertNil(u.noteAccent)
+    }
+
+    func testEmptyWindowObjectIsMissingRatherThanZeroUsage() {
+        XCTAssertNil(CodexUsageParser.window([:]))
+        XCTAssertNotNil(CodexUsageParser.window(["usedPercent": 0, "resetsAt": parserNow.timeIntervalSince1970 + 60]))
     }
 
     func testUnlimitedCreditsAreExplicitlyNotZeroUsage() {

@@ -122,6 +122,7 @@ final class ProcScanTests: XCTestCase {
         let busyPct = procs.first { $0.pid == busy.processIdentifier }?.cpuPercent ?? -1
         let idlePct = procs.first { $0.pid == idle.processIdentifier }?.cpuPercent ?? -1
         XCTAssertGreaterThan(busyPct, 50, "busy process should read near 100%")
+        XCTAssertLessThan(busyPct, 150, "Mach ticks should be converted to nanoseconds exactly once")
         XCTAssertGreaterThanOrEqual(idlePct, 0)
         XCTAssertLessThan(idlePct, 1.5, "sleeping process should read ~0%")
     }
