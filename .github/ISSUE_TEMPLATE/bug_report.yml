@@ -1,0 +1,58 @@
+name: Bug report
+description: Something is inaccurate, broken or unreliable
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include real credentials, account identifiers, prompts,
+        transcripts, private quota data or signing secrets.
+  - type: input
+    id: version
+    attributes:
+      label: MeowBar version
+      placeholder: "for example 1.3"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and chip
+      placeholder: "for example macOS 15.2, M3"
+    validations:
+      required: true
+  - type: checkboxes
+    id: providers
+    attributes:
+      label: Providers involved
+      options:
+        - label: Claude Code
+        - label: Codex
+        - label: Devin
+        - label: None / installation / update
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include exact error text after removing secrets or personal details.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      placeholder: "1. …\n2. …\n3. …"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Additional context
+      description: Optional screenshots using synthetic/demo data only, whether Always fresh is enabled, and whether the data is stale or unknown.

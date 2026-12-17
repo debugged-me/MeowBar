@@ -91,10 +91,13 @@ credential extraction, undocumented token refresh or an unverified endpoint.
 
 ## Scope notes
 
-MeowBar reads local agent activity state to detect whether Claude, Codex or
-Devin is actively working. It does not upload prompts, transcripts, source
-code, usage content or task contents. Network access should be limited to
-provider quota/status interfaces and the daily update check.
+MeowBar reads local process state and bounded portions of provider activity
+logs to detect whether Claude, Codex or Devin is actively working. Those logs
+can contain sensitive work content, so they are local-only input: MeowBar does
+not upload prompts, transcripts, source code, usage content or task contents
+and does not persist the scanned log contents. Network access should be
+limited to provider quota/status interfaces and the daily update check. See
+PRIVACY.md for the full data inventory.
 
 The optional `mobile/` mirror is not part of the application's automatic
 network surface. It is an explicit local-network HTTP integration; because it

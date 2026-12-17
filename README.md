@@ -152,12 +152,28 @@ numbers.
 
 ## Privacy
 
-No analytics, no telemetry, no MeowBar accounts. Network access is limited to
-provider quota/status interfaces and one daily update check. MeowBar does not
-read Claude's Keychain item or refresh OAuth tokens. Codex credentials stay
-inside the Codex CLI. Devin's CLI credential file is read locally and used only
-to authenticate directly to the configured Devin/Windsurf HTTPS service. Local
-cache, history and bridge files are owner-only.
+No analytics, no telemetry, no MeowBar accounts. MeowBar does not read Claude's
+Keychain item or refresh OAuth tokens. Codex credentials stay inside the Codex
+CLI. Devin's CLI credential file is read locally and used only to authenticate
+directly to the configured Devin/Windsurf HTTPS service. Network access is
+limited to provider quota/status interfaces and the daily GitHub update check;
+a release DMG is downloaded only after you choose it.
+
+Quota cache, history and bridge files are owner-only. Usage history and derived
+task spans are retained locally for 8 days. The optional Claude bridge changes
+only Claude Code's `statusLine` setting, preserves your existing status line,
+and restores it when disabled. The full data inventory — including activity-log
+access, subprocesses, retention, revocation and removal steps — is in
+[PRIVACY.md](PRIVACY.md); security reporting is in [SECURITY.md](SECURITY.md).
+
+
+## Contributing and release notes
+
+Contributions are welcome within the local-first, dependency-light scope in
+[CONTRIBUTING.md](CONTRIBUTING.md). Behavior changes are tracked in
+[CHANGELOG.md](CHANGELOG.md), release verification is in
+[RELEASING.md](RELEASING.md), and launch/community materials are drafted in
+[docs/community-launch.md](docs/community-launch.md) for owner review.
 
 ## Build and run
 
