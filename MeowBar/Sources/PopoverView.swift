@@ -66,33 +66,19 @@ struct PopoverView: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // One flat list, battery-menu style: hairlines between sections
+        // instead of a bordered card per provider.
+        VStack(alignment: .leading, spacing: 4) {
             header
-            if let advice = UsageAdvisor.advice(providers: providers) {
-                Label {
-                    Text(advice)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "lightbulb")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(colorScheme == .dark ? 0.10 : 0.07),
-                            in: .rect(cornerRadius: 10))
-                .accessibilityElement(children: .combine)
-            }
             ForEach(Array(providers.enumerated()), id: \.offset) { i, usage in
+                hairline
                 ProviderBlock(usage: usage,
                               running: runningFlag(usage.name),
                               store: store,
                               expanded: expandedBinding(usage.name),
                               delay: 0.04 + Double(i) * 0.05)
             }
+            hairline
             footer
         }
         .padding(10)
@@ -132,30 +118,56 @@ struct PopoverView: View {
 
     // MARK: Header — the cat plus the one line you'd read first
 
+    private var hairline: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10))
+            .frame(height: 0.5)
+            .padding(.horizontal, 10)
+    }
+
     private var header: some View {
         HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(statusLine.color.opacity(colorScheme == .dark ? 0.18 : 0.10))
+                    .fill(statusLine.color.opacity(colorScheme == .dark ? 0.16 : 0.10))
                 CatView(mood: catMood, size: 15, animating: store.popoverShown)
                     .offset(x: 4)
             }
             .frame(width: 34, height: 34)
 
-            Text(statusLine.text)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(statusLine.color)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(statusLine.text)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(statusLine.color)
+                    .lineLimit(1)
+                // The answer to "so what do I use instead?" — one quiet line
+                // under the headline, only when something is limited and
+                // another provider has fresh headroom.
+                if let alt = alternativeLine {
+                    Text(alt)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(supportingText(colorScheme))
+                        .lineLimit(1)
+                        .help("Quota data can lag. Confirm before switching.")
+                }
+            }
+            .accessibilityElement(children: .combine)
             Spacer()
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.045),
-                    in: .rect(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(statusLine.color.opacity(0.18), lineWidth: 0.7)
-        }
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    // "Codex has 86% left" when a provider is at or near its wall. Reuses the
+    // advisor's rules: stale, erroring or unknown data is never suggested.
+    private var alternativeLine: String? {
+        guard let limited = providers
+                .filter({ ($0.worstUsed ?? 0) >= 90 })
+                .max(by: { ($0.worstUsed ?? 0) < ($1.worstUsed ?? 0) }),
+              let alt = UsageAdvisor.bestAlternative(in: providers, excluding: limited.name)
+        else { return nil }
+        return alt.unlimited ? "\(alt.name) is unlimited" : alt.summary
     }
 
     // What the whole popover boils down to, worst news first.
@@ -163,7 +175,7 @@ struct PopoverView: View {
         if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 100 }) {
             // The one fact you opened this for: when you can work again.
             let reset = u.blocker?.resetsAt.flatMap { $0 > Date() ? $0 : nil }
-            return ("\(u.name) maxed" + (reset.map { " · back in \(Countdown.compact(to: $0))" } ?? ""), .red)
+            return ("\(u.name) maxed" + (reset.map { " · back \(Countdown.long(to: $0))" } ?? ""), .red)
         }
         if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 90 }) {
             let eta = u.displayTimeToEmpty
@@ -211,8 +223,9 @@ struct PopoverView: View {
             .help("Refresh now (r)")
             settingsMenu
         }
-        .padding(.horizontal, 3)
-        .padding(.top, 2)
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 2)
     }
 
     private var settingsMenu: some View {
@@ -357,6 +370,13 @@ struct ProviderBlock: View {
             return "Last active \(Countdown.ago(at))"
         }
         return nil
+    }
+
+    // The exhausted window that is blocking this provider right now, if any
+    // (the latest-resetting one when several are maxed — see `blocker`).
+    private var blockingWindow: UsageWindow? {
+        guard let b = usage.blocker, b.usedPercent >= 100 else { return nil }
+        return b
     }
 
     private var stateDescription: String {
@@ -520,28 +540,31 @@ struct ProviderBlock: View {
             if !unlimited && (usage.hasData || usage.error == nil) {
                 let detailed = expanded.wrappedValue && canExpand
                 let sessionLabel = usage.name == "Devin" ? "Daily · 24h" : "Session · 5h"
-                WindowRow(provider: usage.name, title: sessionLabel, w: usage.session, tint: brandColor,
+                // A maxed window decides when you can work again. While it
+                // holds, the provider's other windows are beside the point:
+                // they shrink to one muted line rather than show a big
+                // "86% left" you can't actually use.
+                let wall = blockingWindow
+                WindowRow(provider: usage.name, title: sessionLabel, w: usage.session,
                           clockStarting: usage.name == "Claude" && store?.clockStarting == true,
-                          animating: store?.popoverShown == true, detailed: detailed)
-                WindowRow(provider: usage.name, title: "Weekly · 7d", w: usage.weekly, tint: brandColor,
-                          animating: store?.popoverShown == true, detailed: detailed)
+                          animating: store?.popoverShown == true, detailed: detailed,
+                          sidelined: wall != nil && usage.session != wall)
+                WindowRow(provider: usage.name, title: "Weekly · 7d", w: usage.weekly,
+                          animating: store?.popoverShown == true, detailed: detailed,
+                          sidelined: wall != nil && usage.weekly != wall)
                 ForEach(usage.extras ?? [], id: \.label) { e in
                     WindowRow(provider: usage.name,
                               title: e.label + extraSpanSuffix(e.window),
-                              w: e.window, tint: brandColor,
-                              animating: store?.popoverShown == true, detailed: detailed)
+                              w: e.window,
+                              animating: store?.popoverShown == true, detailed: detailed,
+                              sidelined: wall != nil && e.window != wall)
                 }
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background(Color.primary.opacity(hovering ? 0.090 : (colorScheme == .dark ? 0.060 : 0.035)),
-                    in: .rect(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(running ? brandColor.opacity(0.34) : Color.primary.opacity(0.09),
-                              lineWidth: running ? 1 : 0.6)
-        }
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(hovering ? (colorScheme == .dark ? 0.06 : 0.04) : 0),
+                    in: .rect(cornerRadius: 10))
         .contextMenu {
             if let action = openAction {
                 Button(openTitle) { UsageService.perform(action) }
@@ -712,14 +735,18 @@ struct WindowRow: View {
     var provider: String = ""
     let title: String
     let w: UsageWindow?
-    var tint: Color = .accentColor
     var clockStarting = false
     var animating = true
-    // Expanded cards show the full readout ("% used" + pace verdict); the
-    // quiet default keeps only the reset, unless pace is already a warning.
+    // Expanded cards add the pace verdict even when it's calm; the quiet
+    // default only speaks up when pace is a warning.
     var detailed = false
+    // Another window of the same provider is maxed. This one can't be used
+    // until that resets, so it collapses to a single muted line.
+    var sidelined = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var spokenTitle: String { title.replacingOccurrences(of: " · ", with: ", ") }
 
     var body: some View {
         if let w, w.isUnknown() {
@@ -731,19 +758,29 @@ struct WindowRow: View {
                     Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
                     Spacer()
                     Text("unknown")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(supportingText(colorScheme))
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.07), in: .capsule)
                 }
-                Text("reset passed · waiting for fresh quota data")
+                Text("reset passed · waiting for fresh numbers")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(supportingText(colorScheme))
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): quota unknown, waiting for fresh data")
+            .accessibilityLabel("\(provider) \(spokenTitle): quota unknown, waiting for fresh data")
+        } else if let w, sidelined {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
+                Spacer()
+                Text("\(Int(max(0, 100 - w.usedPercent)))% left · on hold")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(supportingText(colorScheme))
+                    .monospacedDigit()
+            }
+            .help("Another limit is maxed, so this one can't be used until that resets")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(provider) \(spokenTitle): \(Int(max(0, 100 - w.usedPercent))) percent left, on hold until the maxed limit resets")
         } else if let w {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .lastTextBaseline) {
                     Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
                     Spacer()
@@ -753,38 +790,39 @@ struct WindowRow: View {
                 // the glass popover on macOS 26 and renders gray regardless.
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.14))
-                            .overlay {
-                                Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                            }
-                        Capsule().fill(barGradient)
+                        Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.10))
+                        Capsule().fill(barColor)
                             .frame(width: max(0, geo.size.width * min(w.usedPercent, 100) / 100))
                             .animation(animating && !reduceMotion ? .spring(duration: 0.5, bounce: 0.15) : nil,
                                        value: w.usedPercent)
                         // Even-pace marker: where usage would sit if burned
                         // evenly. Fill past it = ahead of pace.
-                        if let f = w.elapsedFraction(), f > 0.02, f < 0.98 {
-                            Capsule().fill(Color.primary.opacity(0.7))
-                                .frame(width: 2.5, height: 9)
-                                .offset(x: geo.size.width * f - 1.25)
+                        if w.usedPercent < 100, let f = w.elapsedFraction(), f > 0.02, f < 0.98 {
+                            Capsule().fill(Color.primary.opacity(0.55))
+                                .frame(width: 2, height: 10)
+                                .offset(x: geo.size.width * f - 1)
                         }
                     }
                 }
-                .frame(height: 8)
+                .frame(height: 6)
                 .help(paceHelp)
                 if !bottomText.isEmpty || !verdict.isEmpty {
                     HStack {
-                        Text(bottomText).font(.caption2.weight(.medium)).foregroundStyle(supportingText(colorScheme)).lineLimit(1)
+                        Text(bottomText).font(.caption2.weight(.medium))
+                            .foregroundStyle(w.usedPercent >= 100 ? Color.primary : supportingText(colorScheme))
+                            .lineLimit(1)
                             .help(resetHelp)
                         Spacer()
                         Text(verdict).font(.caption2.weight(.medium)).foregroundStyle(verdictColor)
+                            .lineLimit(1)
                             .help("A guess from your pace so far in this window — it changes as you work")
                     }
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): "
-                + "\(Int(max(0, 100 - w.usedPercent))) percent left. \(bottomText). \(w.paceVerdict())")
+            .accessibilityLabel(w.usedPercent >= 100
+                ? "\(provider) \(spokenTitle): blocked. \(bottomText)."
+                : "\(provider) \(spokenTitle): \(Int(max(0, 100 - w.usedPercent))) percent left. \(bottomText). \(w.paceVerdict())")
         } else {
             HStack {
                 Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
@@ -792,27 +830,22 @@ struct WindowRow: View {
                 Text("—").font(.caption).foregroundStyle(supportingText(colorScheme))
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(title.replacingOccurrences(of: " · ", with: ", ")): no quota window reported")
+            .accessibilityLabel("\(provider) \(spokenTitle): no quota window reported")
         }
     }
 
-    // The glance-number: how much is LEFT, big and rounded. When the window
-    // is maxed the only useful number is the reset — that becomes the chip.
+    // The glance-number: how much is LEFT. A maxed window has nothing left
+    // to count, so it says so in words; the reset moves to the line below.
     @ViewBuilder
     private var trailing: some View {
-        if let w, w.usedPercent >= 100, let reset = w.resetsAt, reset > Date() {
-            Label(Countdown.compact(to: reset), systemImage: "arrow.clockwise")
-                .labelStyle(.titleAndIcon)
-                .font(.caption.weight(.semibold))
-                .monospacedDigit()
+        if let w, w.usedPercent >= 100 {
+            Text("Blocked")
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
                 .foregroundStyle(.red)
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Color.red.opacity(colorScheme == .dark ? 0.22 : 0.13), in: .capsule)
-                .help(resetHelp)
         } else if let w {
             (Text("\(Int(max(0, 100 - w.usedPercent)))%")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
-                .foregroundStyle(barColor)
+                .foregroundStyle(numberColor)
                 + Text(" left")
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(supportingText(colorScheme)))
@@ -823,41 +856,48 @@ struct WindowRow: View {
         }
     }
 
+    // One line of context: when it resets — or, when maxed, when you're back.
     private var bottomText: String {
         guard let w else { return "" }
-        if w.usedPercent == 0, w.resetsAt == nil { return resetText }
-        if w.usedPercent >= 100 { return "" }       // the reset chip says it all
-        if w.usedPercent >= 75 || !detailed { return resetText } // bar color already says "high"
-        return ["\(Int(w.usedPercent))% used", resetText]
-            .filter { !$0.isEmpty }
-            .joined(separator: " · ")
+        if w.usedPercent >= 100 {
+            guard let reset = w.resetsAt, reset > Date() else { return "resetting now" }
+            return "back \(Countdown.long(to: reset))"
+        }
+        return resetText
     }
 
     // Collapsed rows keep pace judgments quiet until they're warnings —
     // "may run out in ~1h" is too useful to hide behind the chevron.
     private var verdict: String {
-        guard let w else { return "" }
+        guard let w, w.usedPercent < 100 else { return "" }
         if detailed { return w.paceVerdict() }
         return [.warn, .bad].contains(w.paceSeverity()) ? w.paceVerdict() : ""
     }
 
+    // Calm by default: neutral under 75% used, amber from 75%, red from 90%.
+    // Brand colour stays on the provider icon, so colour here only ever
+    // means "how close to the wall".
     private var barColor: Color {
-        guard let w else { return tint }
-        return w.usedPercent >= 90 ? .red : w.usedPercent >= 75 ? .orange : tint
+        guard let w else { return neutralFill }
+        return w.usedPercent >= 90 ? .red : w.usedPercent >= 75 ? .orange : neutralFill
     }
 
-    private var barGradient: LinearGradient {
-        LinearGradient(colors: [barColor.opacity(0.75), barColor],
-                       startPoint: .leading, endPoint: .trailing)
+    private var numberColor: Color {
+        guard let w, w.usedPercent >= 75 else { return .primary }
+        return barColor
     }
 
+    private var neutralFill: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.62 : 0.50)
+    }
+
+    // A pace forecast is a heads-up, not an alarm: amber, until the window
+    // itself is in the red zone.
     private var verdictColor: Color {
         switch w?.paceSeverity() ?? .none {
-        case .none: return supportingText(colorScheme)
-        case .good: return successColor(colorScheme)
-        case .ok: return supportingText(colorScheme)
+        case .none, .good, .ok: return supportingText(colorScheme)
         case .warn: return .orange
-        case .bad: return .red
+        case .bad: return (w?.usedPercent ?? 0) >= 90 ? .red : .orange
         }
     }
 

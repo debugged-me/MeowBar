@@ -9,9 +9,9 @@ remove it. It was reviewed against the implementation on 2026-12-17.
 
 | Provider | What MeowBar uses | What it deliberately does not do |
 | --- | --- | --- |
-| Claude Code | Claude Code's documented status-line input for quota metadata; the read-only `claude auth status` probe for installed/sign-in/plan state | Read the `Claude Code-credentials` Keychain item, refresh OAuth tokens or call undocumented Anthropic usage endpoints |
+| Claude Code | Claude Code's status-line input for quota metadata when it is fresh; otherwise Claude Code's `Claude Code-credentials` Keychain item, refreshed when expired, to call Anthropic's OAuth usage endpoint; the read-only `claude auth status` probe for sign-in/plan state | Copy tokens anywhere else, log them, or send them to any host but Anthropic |
 | Codex | The documented `codex app-server` JSON-RPC methods `account/read` and `account/rateLimits/read` | Read `~/.codex/auth.json`, copy tokens or refresh credentials itself |
-| Devin | The documented Devin CLI `credentials.toml`, read-only, to authenticate a direct HTTPS `GetUserStatus` quota request | Read browser cookies, IDE safe-storage keys or Devin session content |
+| Devin | The Devin CLI `credentials.toml` when present, otherwise the Devin desktop app's saved session (decrypted with its "Devin Safe Storage" Keychain key), to authenticate a direct HTTPS `GetUserStatus` quota request | Read browser cookies or Devin session content |
 
 Claude and Codex provider network authentication remains inside their own
 CLIs. Devin's access token is read locally and sent only to the configured

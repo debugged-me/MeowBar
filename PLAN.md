@@ -12,11 +12,11 @@ availability checks.
 
 ### Claude Code
 
-- Claude usage is push-only through Claude Code's documented `statusLine`
-  mechanism.
-- MeowBar never reads the `Claude Code-credentials` Keychain item, never
-  refreshes Anthropic OAuth tokens and never calls undocumented Anthropic usage
-  endpoints.
+- Fresh status-line numbers win. When there are none (always the case for
+  the GUI apps, which never render a status line), MeowBar reads Claude Code's
+  `Claude Code-credentials` Keychain item, refreshes the token if expired (or
+  lets `claude` renew itself), and calls `GET /api/oauth/usage` with 429
+  back-off and a last-good cache.
 - If the user enables **Always fresh**, MeowBar copies its signed
   `meowbar-statusline` helper to its private Application Support directory and
   points Claude Code's `statusLine.command` at it.
@@ -41,7 +41,8 @@ availability checks.
 ### Devin
 
 - Devin has no documented machine-readable quota command yet. MeowBar reads
-  only the documented Devin CLI credentials file:
+  the Devin CLI credentials file when present, otherwise the Devin desktop
+  app's saved session (Chromium os_crypt, "Devin Safe Storage" key). CLI path:
   `$XDG_DATA_HOME/devin/credentials.toml` or
   `~/.local/share/devin/credentials.toml`.
 - The file is re-read for refreshes rather than keeping a long-lived token copy.

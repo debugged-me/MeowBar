@@ -12,12 +12,14 @@ struct UsageWindow: Codable, Equatable {
 // What the user can do about an error state — rendered as a button under it.
 enum ProviderAction: Equatable {
     case installStatusline      // install/repair the Claude statusline bridge
+    case renewClaude            // let Claude Code renew its own sign-in
     case runInTerminal(String)  // e.g. "codex login"
     case openApp(String)        // e.g. "Devin" in /Applications
 
     var title: String {
         switch self {
         case .installStatusline: return "Enable Always fresh"
+        case .renewClaude: return "Renew sign-in"
         case .runInTerminal(let cmd): return "Run `\(cmd)` in Terminal"
         case .openApp(let app): return "Open \(app)"
         }
@@ -154,13 +156,20 @@ extension ProviderUsage {
     }
 
     // Copy with every window brought up to date (see UsageWindow.normalized).
+    // Windows with an impossible reset are dropped here too, so a bad value
+    // already sitting in the cache can't come back after an update.
     func normalized(now: Date = Date()) -> ProviderUsage {
         var u = self
-        u.session = session?.normalized(now: now)
-        u.weekly = weekly?.normalized(now: now)
-        u.extras = extras?.map {
-            NamedWindow(label: $0.label, window: $0.window.normalized(now: now))
+        func keep(_ w: UsageWindow?) -> UsageWindow? {
+            guard let w, !w.hasImpossibleReset(now: now) else { return nil }
+            return w.normalized(now: now)
         }
+        u.session = keep(session)
+        u.weekly = keep(weekly)
+        let kept = (extras ?? []).compactMap { e in
+            keep(e.window).map { NamedWindow(label: e.label, window: $0) }
+        }
+        u.extras = extras == nil ? nil : (kept.isEmpty ? nil : kept)
         return u
     }
 }
@@ -172,6 +181,14 @@ extension UsageWindow {
     // can tell those apart, so expired data is unknown — never silently zero.
     func isUnknown(now: Date = Date()) -> Bool {
         resetsAt.map { $0 <= now } ?? false
+    }
+
+    // A reset farther off than one whole window can't be real — a 5h window
+    // can't reset in six years. That's a test fixture or a unit mix-up, not
+    // quota data, so parsers drop the window instead of showing it.
+    func hasImpossibleReset(now: Date = Date()) -> Bool {
+        guard let reset = resetsAt, let win = windowSeconds, win > 0 else { return false }
+        return reset.timeIntervalSince(now) > win * 1.05 + 300
     }
 
     // Kept as the cache/snapshot normalization hook. Reset arithmetic is not

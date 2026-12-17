@@ -156,10 +156,12 @@ numbers.
 
 ## Privacy
 
-No analytics, no telemetry, no MeowBar accounts. MeowBar does not read Claude's
-Keychain item or refresh OAuth tokens. Codex credentials stay inside the Codex
-CLI. Devin's CLI credential file is read locally and used only to authenticate
-directly to the configured Devin/Windsurf HTTPS service. Network access is
+No analytics, no telemetry, no MeowBar accounts. For Claude, MeowBar uses
+Claude Code's own sign-in from your Keychain (refreshing it when expired) to
+ask Anthropic for your usage, unless the status line has fresher numbers. Codex
+credentials stay inside the Codex CLI. Devin's sign-in (CLI file or desktop
+app) is read locally and used only to authenticate directly to the configured
+Devin/Windsurf HTTPS service. Network access is
 limited to provider quota/status interfaces and the daily GitHub update check;
 a release DMG is downloaded only after you choose it.
 

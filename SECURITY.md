@@ -22,13 +22,18 @@ branch from source.
 
 MeowBar is designed around these rules:
 
-- Claude: no `Claude Code-credentials` Keychain reads, no OAuth token refresh
-  and no undocumented Anthropic usage endpoint. Quota arrives only through
-  Claude Code's own status-line mechanism when the user enables it.
+- Claude: quota comes from Claude Code's status line when it has fresh numbers
+  (terminal `claude`). Otherwise MeowBar reads Claude Code's own
+  `Claude Code-credentials` Keychain item, refreshes that token when it has
+  expired (writing it back to the same item), and calls Anthropic's OAuth usage
+  endpoint. That endpoint is undocumented and may change. Without this path,
+  the GUI apps (desktop, editor panels) report nothing.
 - Codex: quota is requested through `codex app-server`; Codex credentials stay
   inside the Codex CLI.
-- Devin: only the Devin CLI's documented `credentials.toml` is read, read-only,
-  and only for the direct provider quota request. The endpoint used for quota
+- Devin: the Devin CLI's `credentials.toml` is read, read-only, when present.
+  Otherwise MeowBar decrypts the Devin desktop app's saved session (its
+  `state.vscdb` secret, keyed by the "Devin Safe Storage" Keychain password).
+  Either token is used only for the direct provider quota request. The endpoint used for quota
   is not documented as a stable public API, so this integration is deliberately
   conservative.
 - Provider tokens are never written to MeowBar cache, history, logs, analytics

@@ -37,6 +37,42 @@ final class ClaudeSnapshotParserTests: XCTestCase {
         XCTAssertNil(u?.extras?.first?.window.windowSeconds)
     }
 
+    // A leftover test fixture (resets_at 1999999999) once showed
+    // "resets in 2343d 17h" on a 5h window. No real window resets later
+    // than one full span away, so such a window is dropped, not shown.
+    func testImpossibleResetIsDropped() {
+        let snap: [String: Any] = [
+            "observed_at": parserNow.timeIntervalSince1970,
+            "windows": [
+                "five_hour": ["used_percentage": 42, "resets_at": parserNow.timeIntervalSince1970 + 200_000_000],
+                "seven_day": ["used_percentage": 30, "resets_at": parserNow.timeIntervalSince1970 + 6 * 86400],
+            ],
+        ]
+        let u = ClaudeSnapshotParser.usage(from: snap, now: parserNow)
+        XCTAssertNil(u?.session)
+        XCTAssertEqual(u?.weekly?.usedPercent, 30)
+
+        let onlyBad: [String: Any] = [
+            "observed_at": parserNow.timeIntervalSince1970,
+            "windows": ["five_hour": ["used_percentage": 42, "resets_at": parserNow.timeIntervalSince1970 + 200_000_000]],
+        ]
+        XCTAssertNil(ClaudeSnapshotParser.usage(from: onlyBad, now: parserNow))
+        // A full-length fresh window (reset exactly 5h out) still counts.
+        XCTAssertNotNil(ClaudeSnapshotParser.window(["used_percentage": 1, "resets_at": parserNow.timeIntervalSince1970 + 18000],
+                                                    seconds: 18000, now: parserNow))
+    }
+
+    // The same bad value already written to usage-cache.json must not come
+    // back on the next launch: cache loads go through normalized().
+    func testCachedImpossibleResetIsDroppedOnLoad() {
+        var u = ProviderUsage(name: "Claude")
+        u.session = UsageWindow(usedPercent: 42, resetsAt: parserNow.addingTimeInterval(200_000_000), windowSeconds: 18000)
+        u.weekly = UsageWindow(usedPercent: 30, resetsAt: parserNow.addingTimeInterval(86400), windowSeconds: 604800)
+        let n = u.normalized(now: parserNow)
+        XCTAssertNil(n.session)
+        XCTAssertEqual(n.weekly?.usedPercent, 30)
+    }
+
     func testMalformedOrEmptySnapshotIsUnavailable() {
         XCTAssertNil(ClaudeSnapshotParser.usage(from: [:], now: parserNow))
         XCTAssertNil(ClaudeSnapshotParser.usage(from: ["windows": [:]], now: parserNow))
@@ -80,7 +116,7 @@ final class CodexUsageParserTests: XCTestCase {
             "secondary": ["usedPercent": 40, "windowDurationMins": 10080, "resetsAt": reset + 86400],
             "credits": ["unlimited": false],
         ]]
-        let u = CodexUsageParser.usage(accountResult: account, rateLimitResult: rate)
+        let u = CodexUsageParser.usage(accountResult: account, rateLimitResult: rate, now: parserNow)
         XCTAssertEqual(u.session?.usedPercent, 12.5)
         XCTAssertEqual(u.session?.windowSeconds, 18000)
         XCTAssertEqual(u.weekly?.windowSeconds, 604800)

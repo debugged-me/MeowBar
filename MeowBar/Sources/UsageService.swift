@@ -1,4 +1,5 @@
 import Foundation
+import CommonCrypto
 import SQLite3
 import UserNotifications
 
@@ -118,11 +119,10 @@ func cliPath(_ name: String) -> String? {
 
 // MARK: - Provider-local credential discovery (read-only)
 
-// MeowBar no longer reads provider-owned keychain items, refreshes OAuth
-// tokens, or rewrites CLI credential files. Claude and Codex usage come from
-// their CLIs' own interfaces. Devin has no documented machine-readable quota
-// command yet; its documented CLI credentials file is read-only and used only
-// for the read-only quota query below.
+// Codex usage comes from its CLI's own app-server interface. Claude uses the
+// status-line bridge when it has fresh numbers and otherwise Claude Code's
+// own sign-in (below). Devin prefers its CLI credentials file and falls back
+// to the desktop app's sign-in.
 
 private func devinCredentialsPath() -> String {
     if let xdg = ProcessInfo.processInfo.environment["XDG_DATA_HOME"],
@@ -157,6 +157,227 @@ private func devinStatusEndpoint(_ credential: DevinCLICredential) throws -> URL
         throw UsageError.actionable("Devin's API server URL is invalid", nil)
     }
     return url
+}
+
+// MARK: - Claude Code sign-in (restored)
+//
+// The GUI apps (Claude desktop, editor panels) never run Claude Code's status
+// line, so the push bridge alone leaves Claude empty. This is the original,
+// working path: read Claude Code's own OAuth item from the login Keychain,
+// refresh it when expired, and ask the usage endpoint directly.
+
+private let claudeService = "Claude Code-credentials"
+
+// Keychain accounts holding a "Claude Code-credentials" item (current user
+// first). Cached 10 min: dumping the keychain every 30s is wasteful.
+private var claudeAccountsCache: (at: Date, accounts: [String])?
+
+private func claudeKeychainAccounts() -> [String] {
+    if let c = claudeAccountsCache, Date().timeIntervalSince(c.at) < 600 { return c.accounts }
+    var accts = [NSUserName()]
+    let loginKeychain = NSHomeDirectory() + "/Library/Keychains/login.keychain-db"
+    let (status, dump) = runProcess("/usr/bin/security", ["dump-keychain", loginKeychain])
+    defer { if status == 0 { claudeAccountsCache = (Date(), accts) } }
+    var acct: String? = nil, isClaude = false
+    func flush() {
+        if isClaude, let a = acct, !accts.contains(a) { accts.append(a) }
+        acct = nil; isClaude = false
+    }
+    for line in dump.split(separator: "\n") {
+        if line.hasPrefix("keychain:") || line.hasPrefix("class:") { flush() }
+        if let m = line.range(of: "\"acct\"<blob>=\"[^\"]*\"", options: .regularExpression) {
+            acct = String(line[m]).components(separatedBy: "\"")[3]
+        }
+        if line.contains("\"svce\"<blob>=\"\(claudeService)\"") { isClaude = true }
+    }
+    flush()
+    return accts
+}
+
+// Credentials plus the keychain account they came from, so a refresh writes
+// back to the same item. Picks the freshest item when duplicates exist.
+private func loadClaudeCredentials() throws -> (cred: [String: Any], account: String) {
+    var best: (dict: [String: Any], acct: String, exp: Double)? = nil
+    for acct in claudeKeychainAccounts() {
+        let (status, out) = runProcess("/usr/bin/security",
+            ["find-generic-password", "-s", claudeService, "-a", acct, "-w"])
+        guard status == 0,
+              let dict = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any],
+              dict["claudeAiOauth"] is [String: Any] else { continue }
+        let exp = claudeExpiresAt(dict)
+        if best == nil || exp > best!.exp { best = (dict, acct, exp) }
+    }
+    if let best { return (best.dict, best.acct) }
+    let path = NSHomeDirectory() + "/.claude/.credentials.json"
+    if let data = SecureFileStore.read(atPath: path),
+       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       dict["claudeAiOauth"] != nil {
+        return (dict, NSUserName())
+    }
+    throw UsageError.noCredentials("No Claude sign-in found — open Claude Code once to sign in")
+}
+
+private func saveClaudeCredentials(_ dict: [String: Any], account: String) {
+    guard let data = try? JSONSerialization.data(withJSONObject: dict),
+          let json = String(data: data, encoding: .utf8) else { return }
+    _ = runProcess("/usr/bin/security", ["add-generic-password", "-U", "-a", account, "-s", claudeService, "-w", json])
+}
+
+private func claudeExpiresAt(_ cred: [String: Any]) -> Double {
+    guard let oauth = cred["claudeAiOauth"] as? [String: Any] else { return 0 }
+    return ProviderParse.number(oauth["expiresAt"]) ?? 0
+}
+
+private func refreshClaudeToken(_ cred: [String: Any], account: String) async throws -> [String: Any] {
+    guard let oauth = cred["claudeAiOauth"] as? [String: Any],
+          let refresh = oauth["refreshToken"] as? String, !refresh.isEmpty else {
+        throw UsageError.refreshFailed("Claude sign-in expired — open Claude Code once to renew it")
+    }
+    let (status, data, _) = try await httpRequest(
+        URL(string: "https://api.anthropic.com/v1/oauth/token")!, method: "POST",
+        headers: ["User-Agent": "claude-cli/2.0.30 (external, cli)"],
+        jsonBody: [
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+        ])
+    let resp = jsonDict(data)
+    guard status == 200, let access = resp["access_token"] as? String else {
+        throw UsageError.refreshFailed("Claude sign-in expired and couldn't renew — open Claude Code once")
+    }
+    var updated = cred
+    var newOAuth = oauth
+    newOAuth["accessToken"] = access
+    if let r = resp["refresh_token"] as? String { newOAuth["refreshToken"] = r }
+    let expiresIn = ProviderParse.number(resp["expires_in"]) ?? 28800
+    newOAuth["expiresAt"] = (Date().timeIntervalSince1970 + expiresIn) * 1000
+    updated["claudeAiOauth"] = newOAuth
+    saveClaudeCredentials(updated, account: account)
+    return updated
+}
+
+// Claude Code renews its own token on startup. When ours is expired and the
+// refresh failed, let the CLI renew itself (nothing is sent to the model).
+// Backed off 30 min so a signed-out user doesn't respawn it every cycle.
+private var claudeReviveBlockedUntil = Date.distantPast
+
+private func reviveClaudeToken() -> Bool {
+    guard Date() >= claudeReviveBlockedUntil, let bin = cliPath("claude") else { return false }
+    claudeReviveBlockedUntil = Date().addingTimeInterval(30 * 60)
+    func fresh() -> Bool {
+        guard let (c, _) = try? loadClaudeCredentials() else { return false }
+        return claudeExpiresAt(c) > Date().timeIntervalSince1970 * 1000
+    }
+    _ = runProcess(bin, ["auth", "status"], timeout: 15, cliPathEnvironment: true)
+    if fresh() { return true }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "printf '/exit\\n' | \"$0\"", bin]
+    p.environment = cliEnvironment(for: bin)
+    _ = ProcessRunner.run(p, timeout: 15)
+    return fresh()
+}
+
+private func claudeAccessToken() async throws -> String {
+    var (cred, account) = try loadClaudeCredentials()
+    if claudeExpiresAt(cred) < Date().timeIntervalSince1970 * 1000 {
+        do {
+            cred = try await refreshClaudeToken(cred, account: account)
+        } catch {
+            if reviveClaudeToken(), let (fresh, acct) = try? loadClaudeCredentials() {
+                cred = fresh; account = acct
+            } else { throw error }
+        }
+    }
+    guard let oauth = cred["claudeAiOauth"] as? [String: Any],
+          let token = oauth["accessToken"] as? String, !token.isEmpty else {
+        throw UsageError.noCredentials("No Claude access token — open Claude Code once")
+    }
+    return token
+}
+
+// MARK: - Devin desktop app sign-in (restored)
+//
+// The Devin desktop app is a VS Code fork: its secrets live in
+// state.vscdb under "secret://{...}" keys, each a {"type":"Buffer","data":[…]}
+// blob — "v10" + AES-128-CBC ciphertext keyed by PBKDF2-SHA1 of the
+// "Devin Safe Storage" Keychain password (Chromium os_crypt convention).
+// Used when there is no Devin CLI sign-in.
+
+private let devinDBPath = NSHomeDirectory() +
+    "/Library/Application Support/Devin/User/globalStorage/state.vscdb"
+private let SQLITE_TRANSIENT_PTR = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+private func pbkdf2SHA1(password: String, salt: String, iterations: UInt32, keyLen: Int) -> Data? {
+    var out = [UInt8](repeating: 0, count: keyLen)
+    let ok = password.withCString { pw in salt.withCString { s in
+        CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), pw, strlen(pw), s, strlen(s),
+                             CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), iterations,
+                             &out, keyLen)
+    }}
+    return ok == kCCSuccess ? Data(out) : nil
+}
+
+private func aes128CBCDecrypt(key: Data, ciphertext: Data) -> Data? {
+    var outLen = 0
+    var out = [UInt8](repeating: 0, count: ciphertext.count + kCCBlockSizeAES128)
+    var iv = [UInt8](repeating: 0x20, count: kCCBlockSizeAES128) // 16 spaces, per os_crypt
+    let ok = key.withUnsafeBytes { k in ciphertext.withUnsafeBytes { c in
+        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                CCOptions(kCCOptionPKCS7Padding),
+                k.baseAddress, k.count, &iv, c.baseAddress, c.count, &out, out.count, &outLen)
+    }}
+    return ok == kCCSuccess ? Data(out.prefix(outLen)) : nil
+}
+
+private func devinDesktopSecret(_ secretKey: String) throws -> String {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(devinDBPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        sqlite3_close(db)
+        throw UsageError.noCredentials("Devin app storage not found — sign in to the Devin app first")
+    }
+    defer { sqlite3_close(db) }
+    var stmt: OpaquePointer?
+    let key = "secret://{\"extensionId\":\"codeium.windsurf\",\"key\":\"\(secretKey)\"}"
+    guard sqlite3_prepare_v2(db, "SELECT value FROM ItemTable WHERE key = ?", -1, &stmt, nil) == SQLITE_OK else {
+        throw UsageError.noCredentials("Devin app storage unreadable")
+    }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT_PTR)
+    guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+        throw UsageError.noCredentials("Devin session not found — sign in to the Devin app first")
+    }
+    let blobJSON = String(cString: cStr)
+    guard let bytes = (jsonDict(Data(blobJSON.utf8))["data"] as? [Any])?
+            .compactMap({ ($0 as? NSNumber)?.uint8Value }),
+          bytes.count > 4, bytes[0] == UInt8(ascii: "v") else {
+        throw UsageError.noCredentials("Devin session format unrecognized")
+    }
+    let (status, pw) = runProcess("/usr/bin/security",
+        ["find-generic-password", "-s", "Devin Safe Storage", "-a", "Devin Key", "-w"])
+    guard status == 0, !pw.isEmpty else {
+        throw UsageError.noCredentials("Devin Safe Storage key unavailable — allow access if macOS asks")
+    }
+    guard let keyData = pbkdf2SHA1(password: pw.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   salt: "saltysalt", iterations: 1003, keyLen: 16),
+          let plain = aes128CBCDecrypt(key: keyData, ciphertext: Data(bytes.dropFirst(3))),
+          let str = String(data: plain, encoding: .utf8) else {
+        throw UsageError.noCredentials("Could not decrypt the Devin session")
+    }
+    return str
+}
+
+private func loadDevinDesktopCredential() throws -> DevinCLICredential {
+    let sessions = try devinDesktopSecret("windsurf_auth.sessions")
+    let server = (try? devinDesktopSecret("windsurf_auth.apiServerUrl")) ?? "https://server.codeium.com"
+    guard let arr = try? JSONSerialization.jsonObject(with: Data(sessions.utf8)) as? [[String: Any]],
+          let token = arr.first?["accessToken"] as? String, !token.isEmpty else {
+        throw UsageError.noCredentials("No Devin session — sign in to the Devin app first")
+    }
+    guard EndpointSecurity.secureBaseURL(server) != nil else {
+        throw UsageError.noCredentials("Devin's configured API server is not a valid HTTPS endpoint")
+    }
+    return DevinCLICredential(accessToken: token, apiServerURL: server)
 }
 
 // How much of a transcript the turn trackers read the first time they see it.
@@ -493,30 +714,121 @@ enum UsageService {
         return false
     }
 
-    static func fetchClaude(force: Bool = false) async -> ProviderUsage {
-        var u = ProviderUsage(name: "Claude")
-        let auth = probeClaudeAuth(force: force)
-        u.note = auth.plan
+    // The usage endpoint is aggressively rate-limited (429 + Retry-After).
+    // Keep last-good numbers and back off 1 → 2 → 4 … 15 min instead of
+    // blanking the popover.
+    private static var claudeCache: ProviderUsage? = nil
+    private static var claudeBlockedUntil: Date = .distantPast
+    private static var claude429Streak = 0
 
-        if StatuslineBridge.isInstalled {
-            if var bridged = ClaudeSnapshotParser.usage(from: StatuslineBridge.snapshot() ?? [:]) {
-                bridged.note = bridged.note ?? auth.plan
-                return bridged
-            }
-            if StatuslineBridge.isBroken {
-                u.error = "The Claude status line points at a missing helper — repair it in Settings"
-                u.action = .installStatusline
-                return u
-            }
-            if applyClaudeAuthProblem(auth, to: &u) { return u }
-            u.error = "Always fresh is on but nothing has pushed yet — the status line only runs in terminal `claude`, not in editor panels"
-            return u
+    // Plan label from Claude Code's own credential blob, when `claude auth
+    // status` isn't available (GUI-only installs).
+    private static func keychainPlan() -> String? {
+        guard let (cred, _) = try? loadClaudeCredentials(),
+              let oauth = cred["claudeAiOauth"] as? [String: Any] else { return nil }
+        return PlanNames.display((oauth["subscriptionType"] as? String)
+            ?? (oauth["rateLimitTier"] as? String))
+    }
+
+    static func fetchClaude(force: Bool = false) async -> ProviderUsage {
+        let auth = probeClaudeAuth(force: force)
+
+        // 1. Fresh numbers pushed by the status line (terminal `claude`).
+        if StatuslineBridge.isInstalled,
+           var bridged = ClaudeSnapshotParser.usage(from: StatuslineBridge.snapshot() ?? [:]) {
+            bridged.note = bridged.note ?? auth.plan
+            return bridged
         }
 
-        if applyClaudeAuthProblem(auth, to: &u) { return u }
-        u.error = "Claude usage needs Always fresh: Claude Code sends rate limits through its own status line after each message"
-        u.action = .installStatusline
-        return u
+        // 2. Otherwise ask the usage endpoint with Claude Code's own sign-in.
+        // This is what makes the GUI apps (desktop, editor panels) work: they
+        // never render a status line.
+        var u = ProviderUsage(name: "Claude")
+        u.note = auth.plan
+        if auth.installed, applyClaudeAuthProblem(auth, to: &u) { return u }
+        if var cached = claudeCache, Date() < claudeBlockedUntil {
+            cached.isStale = true
+            return cached
+        }
+        do {
+            var token = try await claudeAccessToken()
+            if u.note == nil { u.note = keychainPlan() }
+            var retried = false
+            while true {
+                let (status, data, hdrs) = try await httpRequest(
+                    URL(string: "https://api.anthropic.com/api/oauth/usage")!,
+                    headers: ["Authorization": "Bearer \(token)", "anthropic-beta": "oauth-2025-04-20"])
+                if status == 429 {
+                    let backoff = min(900, 60 * pow(2, Double(claude429Streak)))
+                    let wait = max(Double(hdrs["retry-after"] ?? "") ?? 0, backoff)
+                    claude429Streak += 1
+                    claudeBlockedUntil = Date().addingTimeInterval(wait)
+                    if var cached = claudeCache { cached.isStale = true; return cached }
+                    throw UsageError.actionable(
+                        "Anthropic is rate-limiting usage checks — retrying \(Notifier.countdown(to: claudeBlockedUntil))", nil)
+                }
+                if (status == 401 || status == 403) && !retried && reviveClaudeToken() {
+                    // Claude Code renewed itself — reload and retry once.
+                    retried = true
+                    token = try await claudeAccessToken()
+                    continue
+                }
+                guard status == 200 else {
+                    if status == 401 || status == 403 {
+                        throw UsageError.http(status, "Claude sign-in rejected — open Claude Code once to renew it")
+                    }
+                    throw UsageError.http(status, "Claude usage unavailable")
+                }
+                claude429Streak = 0
+                let json = jsonDict(data)
+                u.session = claudeWindow(json, keys: ["five_hour", "fiveHour", "session", "session_5h"], seconds: 18000)
+                u.weekly = claudeWindow(json, keys: ["seven_day", "sevenDay", "weekly", "week"], seconds: 604800)
+                u.extras = claudeExtras(json)
+                claudeCache = u
+                return u
+            }
+        } catch {
+            u.error = SecretRedactor.redact(error.localizedDescription)
+            u.action = (error as? UsageError)?.action
+            if u.action == nil, let ue = error as? UsageError {
+                switch ue {
+                case .refreshFailed, .noCredentials: u.action = .renewClaude
+                case .http(let code, _) where code == 401 || code == 403: u.action = .renewClaude
+                default: break
+                }
+            }
+            return u
+        }
+    }
+
+    // Per-model and ancillary windows (seven_day_sonnet, seven_day_opus, …)
+    // come back next to the base pair; label and span come from the key.
+    private static func claudeExtras(_ json: [String: Any]) -> [NamedWindow]? {
+        var out: [NamedWindow] = []
+        for (key, val) in json {
+            guard let label = ExtraWindows.label(forKey: key),
+                  let w = claudeWindow([key: val], keys: [key],
+                      seconds: ExtraWindows.windowSeconds(forKey: key) ?? 604800),
+                  w.resetsAt != nil || w.usedPercent > 0
+            else { continue }
+            out.append(NamedWindow(label: label, window: w))
+        }
+        return out.isEmpty ? nil : out.sorted { $0.label < $1.label }
+    }
+
+    private static func claudeWindow(_ json: [String: Any], keys: [String], seconds: TimeInterval) -> UsageWindow? {
+        for k in keys {
+            guard let w = json[k] as? [String: Any] else { continue }
+            var win = UsageWindow(windowSeconds: seconds)
+            win.usedPercent = min(100, max(0, ProviderParse.number(w["utilization"])
+                ?? ProviderParse.number(w["used_percent"]) ?? 0))
+            for rk in ["resets_at", "reset_at"] {
+                if let s = w[rk] as? String { win.resetsAt = ProviderParse.iso8601(s) }
+                else if let d = ProviderParse.unixDate(w[rk]) { win.resetsAt = d }
+            }
+            return win.hasImpossibleReset() ? nil : win
+        }
+        return nil
     }
 
     // Codex uses the CLI's documented `app-server` JSON-RPC surface. It is
@@ -625,30 +937,63 @@ enum UsageService {
     private static var devinCache: ProviderUsage? = nil
     private static var devinBackoff = BackoffPolicy()
 
+    // Desktop-app credentials need a Keychain read; cache them, and after a
+    // failure (denied prompt, signed out) wait 30 min so macOS doesn't ask
+    // again every refresh.
+    private static var devinDesktopCred: DevinCLICredential? = nil
+    private static var devinDesktopBlockedUntil = Date.distantPast
+
+    private static func devinCredential() throws -> (DevinCLICredential, desktop: Bool) {
+        if let cli = try? loadDevinCredential() { return (cli, false) }
+        if let cached = devinDesktopCred { return (cached, true) }
+        guard Date() >= devinDesktopBlockedUntil else {
+            throw UsageError.noCredentials("Devin isn't signed in — sign in to the Devin app")
+        }
+        do {
+            let c = try loadDevinDesktopCredential()
+            devinDesktopCred = c
+            return (c, true)
+        } catch {
+            devinDesktopBlockedUntil = Date().addingTimeInterval(30 * 60)
+            throw error
+        }
+    }
+
     static func fetchDevin(force: Bool = false) async -> ProviderUsage {
         if !force, let u = backedOffUsage(name: "Devin", cache: devinCache, backoff: devinBackoff) {
             return u
         }
         do {
-            let cred = try loadDevinCredential()
+            let (cred, desktop) = try devinCredential()
             let endpoint = try devinStatusEndpoint(cred)
             let version = UpdateCheck.currentVersion
+            // The desktop app's token is accepted with the app's own client
+            // metadata (the request it makes itself); the CLI token with ours.
+            let metadata: [String: Any] = desktop
+                ? ["api_key": cred.accessToken,
+                   "ide_name": "windsurf", "ide_version": "3.10.67",
+                   "extension_name": "windsurf", "extension_version": "3.10.67",
+                   "locale": "en", "os_name": "macos", "os_arch": "arm64"]
+                : ["apiKey": cred.accessToken,
+                   "ideName": "meowbar", "ideVersion": version,
+                   "extensionName": "meowbar", "extensionVersion": version,
+                   "locale": "en", "osName": "macos", "osArch": "arm64"]
             let (status, data, _) = try await httpRequest(
                 endpoint,
                 method: "POST",
                 headers: ["Connect-Protocol-Version": "1"],
-                jsonBody: ["metadata": [
-                    "apiKey": cred.accessToken,
-                    "ideName": "meowbar", "ideVersion": version,
-                    "extensionName": "meowbar", "extensionVersion": version,
-                    "locale": "en", "osName": "macos", "osArch": "arm64",
-                ]])
+                jsonBody: ["metadata": metadata])
             let json = jsonDict(data)
             if status == 401 || status == 403 || (json["code"] as? String == "unauthenticated") {
                 // A rejected token is user-actionable, but retrying it every
                 // 30s is still pointless. Back off; a manual refresh bypasses.
                 devinBackoff.failure(now: Date(), base: 300, maximum: 1800,
                                      unit: Double.random(in: 0...1))
+                if desktop {
+                    devinDesktopCred = nil   // rotated — re-read next time
+                    throw UsageError.actionable("Devin session rejected — open the Devin app to sign in again",
+                                                .openApp("Devin"))
+                }
                 throw UsageError.actionable(
                     "Devin session rejected — sign in again with `devin auth login`",
                     .runInTerminal("devin auth login"))
@@ -684,6 +1029,10 @@ enum UsageService {
         switch action {
         case .installStatusline:
             try? StatuslineBridge.install()
+        case .renewClaude:
+            // User-triggered: skip the revive back-off.
+            claudeReviveBlockedUntil = .distantPast
+            _ = reviveClaudeToken()
         case .runInTerminal(let cmd):
             let safe = cmd
                 .replacingOccurrences(of: "\\", with: "\\\\")

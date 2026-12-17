@@ -104,17 +104,17 @@ enum ClaudeSnapshotParser {
     static func usage(from snap: [String: Any], now: Date = Date()) -> ProviderUsage? {
         guard let windows = snap["windows"] as? [String: Any] else { return nil }
         var u = ProviderUsage(name: "Claude")
-        u.session = window(windows["five_hour"], seconds: 18000)
-        u.weekly = window(windows["seven_day"], seconds: 604800)
+        u.session = window(windows["five_hour"], seconds: 18000, now: now)
+        u.weekly = window(windows["seven_day"], seconds: 604800, now: now)
         var extras: [NamedWindow] = []
         if let spend = windows["spend_limit"] as? [String: Any],
-           let w = window(spend, seconds: spendWindowSeconds(spend["period"] as? String)),
+           let w = window(spend, seconds: spendWindowSeconds(spend["period"] as? String), now: now),
            w.resetsAt != nil || w.usedPercent > 0 {
             extras.append(NamedWindow(label: "Spend", window: w))
         }
         for (key, val) in windows {
             guard let label = ExtraWindows.label(forKey: key),
-                  let w = window(val, seconds: ExtraWindows.windowSeconds(forKey: key) ?? 604800),
+                  let w = window(val, seconds: ExtraWindows.windowSeconds(forKey: key) ?? 604800, now: now),
                   w.resetsAt != nil || w.usedPercent > 0
             else { continue }
             extras.append(NamedWindow(label: label, window: w))
@@ -141,13 +141,14 @@ enum ClaudeSnapshotParser {
         }
     }
 
-    static func window(_ any: Any?, seconds: TimeInterval?) -> UsageWindow? {
+    static func window(_ any: Any?, seconds: TimeInterval?, now: Date = Date()) -> UsageWindow? {
         guard let w = any as? [String: Any],
               w["used_percentage"] != nil || w["resets_at"] != nil else { return nil }
         var win = UsageWindow(windowSeconds: seconds)
         win.usedPercent = min(100, max(0, ProviderParse.number(w["used_percentage"]) ?? 0))
         if let s = w["resets_at"] as? String { win.resetsAt = ProviderParse.iso8601(s) }
         else { win.resetsAt = ProviderParse.unixDate(w["resets_at"]) }
+        guard !win.hasImpossibleReset(now: now) else { return nil }
         return win
     }
 }
@@ -156,12 +157,13 @@ enum CodexUsageParser {
     // app-server response projection: auth method, plan, primary/secondary
     // windows and the unlimited credit flag. Sign-in errors stay in the app
     // layer because they decide which recovery action to show.
-    static func usage(accountResult: [String: Any], rateLimitResult: [String: Any]) -> ProviderUsage {
+    static func usage(accountResult: [String: Any], rateLimitResult: [String: Any],
+                      now: Date = Date()) -> ProviderUsage {
         var u = ProviderUsage(name: "Codex")
         let account = accountResult["account"] as? [String: Any]
         let rl = rateLimitResult["rateLimits"] as? [String: Any] ?? [:]
-        u.session = window(rl["primary"])
-        u.weekly = window(rl["secondary"])
+        u.session = window(rl["primary"], now: now)
+        u.weekly = window(rl["secondary"], now: now)
         let credits = rl["credits"] as? [String: Any] ?? [:]
         let plan = PlanNames.display((rl["planType"] as? String) ?? (account?["planType"] as? String))
         if credits["unlimited"] as? Bool == true {
@@ -173,7 +175,7 @@ enum CodexUsageParser {
         return u
     }
 
-    static func window(_ any: Any?) -> UsageWindow? {
+    static func window(_ any: Any?, now: Date = Date()) -> UsageWindow? {
         guard let w = any as? [String: Any],
               w["usedPercent"] != nil || w["windowDurationMins"] != nil || w["resetsAt"] != nil else { return nil }
         var win = UsageWindow()
@@ -182,6 +184,7 @@ enum CodexUsageParser {
             win.windowSeconds = mins * 60
         }
         win.resetsAt = ProviderParse.unixDate(w["resetsAt"])
+        guard !win.hasImpossibleReset(now: now) else { return nil }
         return win
     }
 }
