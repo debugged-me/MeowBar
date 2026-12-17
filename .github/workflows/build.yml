@@ -6,13 +6,17 @@ on:
     tags: ['v*']
   pull_request:
 
+# Least privilege by default; the release job opts back into contents:write.
+permissions:
+  contents: read
+
 jobs:
   build:
     # The popover uses macOS 26 APIs behind #available, so it needs the
     # macOS 26 SDK (Xcode 26) to compile.
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # macos-26 images ship several Xcodes and xcode-select may not point at
       # the newest — pick it explicitly or swiftc can't see macOS 26 symbols
       # (glassEffect & friends) and the build step fails every push.
@@ -28,23 +32,26 @@ jobs:
         run: swift test
       - name: Build app + DMG
         run: ./build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MeowBar
           path: |
             build/MeowBar.dmg
             build/version.json
+            build/MeowBar.dmg.sha256
 
   # Tag push (v*) → GitHub Release with the DMG and the update feed. The
   # app's MeowBarUpdateURL reads version.json from the latest release, so
   # tagging a version is the whole ship-it flow.
   release:
+    # Never publish a tag whose test/build job failed.
+    needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-26
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Select latest Xcode
         run: |
           XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
@@ -59,6 +66,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" build/MeowBar.dmg build/version.json \
+          gh release create "$GITHUB_REF_NAME" build/MeowBar.dmg build/version.json build/MeowBar.dmg.sha256 \
             --title "MeowBar $GITHUB_REF_NAME" --generate-notes || \
-          gh release upload "$GITHUB_REF_NAME" build/MeowBar.dmg build/version.json --clobber
+          gh release upload "$GITHUB_REF_NAME" build/MeowBar.dmg build/version.json build/MeowBar.dmg.sha256 --clobber
