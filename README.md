@@ -5,14 +5,14 @@
 <p align="center"><strong>Your AI limits, at a glance.</strong></p>
 
 <p align="center">
-  How much Claude Code and Codex you have left — before the wall, not after.<br>
-  A tiny cat in the menu bar that reads the credentials your tools already store.
+  How much Claude Code, Codex and Devin you have left — before the wall, not after.<br>
+  A tiny cat in the menu bar that uses the sign-ins and interfaces your tools already provide.
 </p>
 
 <p align="center">
   <img alt="macOS 14 and later" src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square">
   <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-M--series-555555?style=flat-square">
-  <img alt="Version 1.2" src="https://img.shields.io/badge/version-1.2-4FB29E?style=flat-square">
+  <img alt="Version 1.3" src="https://img.shields.io/badge/version-1.3-4FB29E?style=flat-square">
   <img alt="Swift" src="https://img.shields.io/badge/code-Swift-F05138?style=flat-square">
   <img alt="MIT code" src="https://img.shields.io/badge/license-MIT-74B087?style=flat-square">
 </p>
@@ -27,6 +27,9 @@
 > macOS will warn once on first launch: right-click → **Open**, or
 > System Settings → Privacy & Security → Open Anyway.
 > [Build from source](#build-and-run)
+>
+> The published v1.3 DMG predates the credential-handling hardening in current
+> `main`; this README documents `main`, which is intended for the next release.
 
 [What it shows](#what-it-shows) | [Install](#install) | [Make it yours](#make-it-yours) | [Tips](#tips) | [Troubleshooting](#troubleshooting)
 
@@ -38,28 +41,32 @@
 
 Claude and Codex rate-limit you on hidden 5-hour and weekly windows — and you
 only find out when the wall hits. MeowBar puts those numbers where they belong:
-always visible, always fresh, zero setup. No accounts, no API keys — it reads
-the credentials your CLI tools already stored on your Mac (Keychain for Claude,
-`codex app-server` for Codex) and calls the same usage endpoints they do.
+always visible, always fresh, zero setup. No accounts and no API keys are typed
+into MeowBar: Claude Code pushes quota through its own status-line interface,
+Codex answers through its own `app-server`, and Devin's documented CLI sign-in
+is read locally, read-only, for its quota query.
 
 ## Install
 
 | Platform | Availability |
 | --- | --- |
 | macOS 14+, Apple Silicon | [Download v1.3](https://github.com/debugged-me/MeowBar/releases/latest/download/MeowBar.dmg) |
-| Homebrew | `brew tap debugged-me/meowbar` → `brew trust debugged-me/meowbar` → `brew install --cask meowbar` |
+| Homebrew | Coming soon — the cask is prepared in `Casks/`; publishing the tap is owner-controlled |
 | Intel Macs | Not supported (Apple Silicon only) |
 
 1. [Download MeowBar.dmg](https://github.com/debugged-me/MeowBar/releases/latest/download/MeowBar.dmg), open it, drag **MeowBar** to **Applications**.
 2. Launch it — macOS warns once since it's ad-hoc signed:
    right-click → **Open** (or System Settings → Privacy & Security → Open Anyway).
-3. Allow the one-time **Keychain prompt** (choose *Always Allow*) so it can read
-   your Claude credentials. Codex needs no prompt.
+3. Choose **Always fresh** during onboarding if you want Claude numbers. This
+   updates Claude Code's `statusLine` setting so Claude can push its limits to
+   MeowBar; your existing status line keeps working and is restored if you turn
+   the feature off. Codex needs no extra setup.
 
 You need to be signed in to `claude` and/or `codex` on that Mac. Claude needs a
-Pro/Max subscription login — pure API-key users have no OAuth credential to read.
-A third provider, Devin, appears automatically when the Devin IDE is signed in
-and hides entirely otherwise.
+Pro/Max subscription login — metered API-key, Bedrock and Vertex configurations
+have no subscription quota to display. A third provider, Devin, appears in the
+popover when the Devin CLI is signed in (`devin auth login`) and hides entirely
+otherwise; its menu-bar readout can be enabled in Settings.
 
 ## What it shows
 
@@ -82,23 +89,28 @@ and hides entirely otherwise.
 - 🐈 **A cat.** Naps when nothing's running, trots while an agent works,
   startles near a limit, celebrates a fresh reset. Holds still under Reduce
   Motion — and only animates while the popover is actually open.
-- 🪶 **Featherweight.** Native Swift, ~100 MB RAM, 0% CPU idle. Idle polling
-  drops to every 2 minutes when nothing is running.
+- 🪶 **Featherweight.** Native Swift. Claude is event-driven, and Codex/Devin
+  idle polling drops to every 2 minutes when nothing is running.
 
 ### Never stale, never blank
 
-Last-good numbers are cached on disk — a relaunch or rate limit shows them with
-their age instead of an error. Repeated 429s back off exponentially. When the
-Claude token expires, MeowBar launches `claude` briefly so it renews itself, and
-error states carry action buttons (`Run codex login in Terminal`, `Open Devin`).
+Last-good numbers are cached on disk — a relaunch or transient failure shows
+them with their age instead of an error. Repeated failures back off exponentially
+with jitter. Expired reset windows are shown as unknown rather than pretending
+they reset to zero, and error states carry action buttons where the provider has
+a real fix (`Run codex login in Terminal`, `devin auth login`).
 
 ### Always-fresh Claude
 
-Optionally, Claude Code pushes its limits through its status line after every
-message — zero polling, no rate-limit delays (Settings → Claude → Always fresh).
-And since Claude's 5-hour window only opens on your first message, MeowBar can
-send a one-word Haiku prompt while you're at the Mac so the reset clock starts
-sooner (Settings → Claude → Start the 5h clock).
+Optionally, terminal Claude Code pushes its limits through its status line after
+message-bearing renders — zero polling, no rate-limit delays (Settings → Claude
+→ Always fresh).
+MeowBar installs a small helper as that status line, chains to your existing one,
+and restores the original when disabled. Since Claude's 5-hour window only opens
+on your first message, MeowBar can send a one-word Haiku prompt while you're at
+the Mac so the reset clock starts sooner (Settings → Claude → Start the 5h
+clock). That clock-starting prompt is off by default because it uses a small
+amount of your Claude quota.
 
 ## Make it yours
 
@@ -134,19 +146,23 @@ numbers.
   network); it shows the last good numbers and keeps retrying.
 - **Codex shows a sign-in error** — run the suggested `codex login` action;
   the button in the popover opens Terminal with it typed for you.
-- **No Claude data** — make sure `claude` is signed in with a Pro/Max
-  subscription, not just an API key.
+- **No Claude data** — enable Settings → Claude → Always fresh, then use the
+  terminal `claude` once so its status line runs. Make sure it is signed in with
+  a Pro/Max subscription rather than metered API-key/cloud billing.
 
 ## Privacy
 
-No analytics, no telemetry, no accounts. The only network calls are the same
-usage endpoints your CLI tools already hit, plus one daily update check.
-Credentials never leave the keychain paths macOS already protects.
+No analytics, no telemetry, no MeowBar accounts. Network access is limited to
+provider quota/status interfaces and one daily update check. MeowBar does not
+read Claude's Keychain item or refresh OAuth tokens. Codex credentials stay
+inside the Codex CLI. Devin's CLI credential file is read locally and used only
+to authenticate directly to the configured Devin/Windsurf HTTPS service. Local
+cache, history and bridge files are owner-only.
 
 ## Build and run
 
 ```sh
-./build.sh   # → build/MeowBar.app + build/MeowBar.dmg (+ ./MeowBar.dmg, ./version.json)
+./build.sh   # → build/MeowBar.app + build/MeowBar.dmg (+ ./MeowBar.dmg, ./version.json, ./MeowBar.dmg.sha256)
 swift test   # unit tests for the pure logic in MeowBar/Sources/Core
 ```
 
@@ -161,14 +177,16 @@ MEOWBAR_NOTARY_PROFILE=meowbar ./build.sh            # signed, notarized, staple
 
 To ship an update: bump `CFBundleShortVersionString` in `Info.plist`, then
 `git tag vX.Y && git push --tags` — CI builds and attaches the DMG +
-`version.json` to the GitHub Release, which the in-app update check reads.
+`version.json` and `MeowBar.dmg.sha256` to the GitHub Release. The in-app
+update check reads the feed and verifies the DMG's exact byte count and SHA-256
+before opening it.
 
 <details>
 <summary><strong>For developers — file map & dev tools</strong></summary>
 
 ```
 MeowBar/Sources/main.swift            app, menu bar icons, island panel, alerts, store
-MeowBar/Sources/UsageService.swift    credentials, providers, statusline bridge, session clock
+MeowBar/Sources/UsageService.swift    provider interfaces, statusline bridge, session clock
 MeowBar/Sources/PopoverView.swift     popover UI, status header, history strip, cat, gear menu
 MeowBar/Sources/CatGlyph.swift        the cat silhouette — one vector mark, tinted everywhere
 MeowBar/Sources/PopoverShot.swift     MEOWBAR_POPOVER_SHOT — float the popover for screenshots
