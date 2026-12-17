@@ -39,6 +39,9 @@ publicly visible behavior.
   permission boundary, supports scan-again and offers an explicit skip path.
 - Popover accessibility labels better distinguish running, idle, stale,
   disconnected, rate-limited, authentication-required and unknown states.
+- High-use states can explain the blocking quota window and a fresh alternative
+  provider's remaining capacity, with explicit uncertainty and no automatic
+  routing.
 - Expanded privacy, security, architecture, contribution, issue and release
   documentation.
 

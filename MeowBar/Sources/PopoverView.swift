@@ -68,6 +68,24 @@ struct PopoverView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
+            if let advice = UsageAdvisor.advice(providers: providers) {
+                Label {
+                    Text(advice)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(supportingText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "lightbulb")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(colorScheme == .dark ? 0.10 : 0.07),
+                            in: .rect(cornerRadius: 10))
+                .accessibilityElement(children: .combine)
+            }
             ForEach(Array(providers.enumerated()), id: \.offset) { i, usage in
                 ProviderBlock(usage: usage,
                               running: runningFlag(usage.name),

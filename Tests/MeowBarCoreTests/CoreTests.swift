@@ -396,3 +396,61 @@ final class VersionTests: XCTestCase {
         XCTAssertFalse(AppVersion.isNewer("1.0", than: "1.1"))
     }
 }
+
+final class UsageAdvisorTests: XCTestCase {
+    func testExplainsBlockerAlternativeAndUncertainty() {
+        var claude = ProviderUsage(name: "Claude")
+        claude.session = UsageWindow(usedPercent: 14, resetsAt: now.addingTimeInterval(3600), windowSeconds: 18000)
+        claude.weekly = UsageWindow(usedPercent: 100, resetsAt: now.addingTimeInterval(86400), windowSeconds: 604800)
+        var codex = ProviderUsage(name: "Codex")
+        codex.session = UsageWindow(usedPercent: 12, resetsAt: now.addingTimeInterval(7200), windowSeconds: 18000)
+        codex.weekly = UsageWindow(usedPercent: 45, resetsAt: now.addingTimeInterval(3 * 86400), windowSeconds: 604800)
+
+        XCTAssertEqual(UsageAdvisor.advice(providers: [claude, codex], now: now),
+                       "Claude is blocked by its weekly window. Codex has 55% left. Quota data can lag; confirm before switching.")
+    }
+
+    func testDoesNotRecommendStaleOrUnknownAlternatives() {
+        var claude = ProviderUsage(name: "Claude")
+        claude.weekly = UsageWindow(usedPercent: 100, resetsAt: now.addingTimeInterval(86400), windowSeconds: 604800)
+        var staleCodex = ProviderUsage(name: "Codex")
+        staleCodex.session = UsageWindow(usedPercent: 10, resetsAt: now.addingTimeInterval(7200), windowSeconds: 18000)
+        staleCodex.isStale = true
+        var unknownDevin = ProviderUsage(name: "Devin")
+        unknownDevin.session = UsageWindow(usedPercent: 10, resetsAt: now.addingTimeInterval(-60), windowSeconds: 86400)
+
+        XCTAssertNil(UsageAdvisor.advice(providers: [claude, staleCodex, unknownDevin], now: now))
+    }
+
+    func testNearCapAdviceUsesMostRestrictiveCurrentWindow() {
+        var claude = ProviderUsage(name: "Claude")
+        claude.session = UsageWindow(usedPercent: 91, resetsAt: now.addingTimeInterval(3600), windowSeconds: 18000)
+        var codex = ProviderUsage(name: "Codex")
+        codex.session = UsageWindow(usedPercent: 20, resetsAt: now.addingTimeInterval(7200), windowSeconds: 18000)
+        codex.weekly = UsageWindow(usedPercent: 69, resetsAt: now.addingTimeInterval(3 * 86400), windowSeconds: 604800)
+
+        XCTAssertEqual(UsageAdvisor.advice(providers: [claude, codex], now: now),
+                       "Claude is nearing its session limit. Codex has 31% left. Quota data can lag; confirm before switching.")
+    }
+
+    func testDoesNotRecommendPartiallyUnknownAlternative() {
+        var claude = ProviderUsage(name: "Claude")
+        claude.weekly = UsageWindow(usedPercent: 100, resetsAt: now.addingTimeInterval(86400), windowSeconds: 604800)
+        var codex = ProviderUsage(name: "Codex")
+        codex.session = UsageWindow(usedPercent: 10, resetsAt: now.addingTimeInterval(7200), windowSeconds: 18000)
+        codex.weekly = UsageWindow(usedPercent: 20, resetsAt: now.addingTimeInterval(-60), windowSeconds: 604800)
+
+        XCTAssertNil(UsageAdvisor.advice(providers: [claude, codex], now: now))
+    }
+
+    func testUnlimitedPlanCanBeTheAlternative() {
+        var claude = ProviderUsage(name: "Claude")
+        claude.weekly = UsageWindow(usedPercent: 100, resetsAt: now.addingTimeInterval(86400), windowSeconds: 604800)
+        var devin = ProviderUsage(name: "Devin")
+        devin.note = "Pro"
+        devin.noteAccent = "unlimited"
+
+        XCTAssertEqual(UsageAdvisor.advice(providers: [claude, devin], now: now),
+                       "Claude is blocked by its weekly window. Devin reports unlimited usage. Quota data can lag; confirm before switching.")
+    }
+}

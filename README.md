@@ -86,6 +86,10 @@ otherwise; its menu-bar readout can be enabled in Settings.
 - 🔔 **Alerts that respect you.** Notifications at 75 / 90 / 95% and on window
   reset, each toggleable; near a limit they point at the other tool if it has
   headroom ("Codex has 70% left"). The item flashes instead of yelling.
+- 🧭 **Advice without automation.** When a provider nears a cap, the popover
+  explains which window is blocking it and which other provider has fresh,
+  measured headroom — with a reminder that quota data can lag. It never
+  switches or routes work for you.
 - 🐈 **A cat.** Naps when nothing's running, trots while an agent works,
   startles near a limit, celebrates a fresh reset. Holds still under Reduce
   Motion — and only animates while the popover is actually open.
