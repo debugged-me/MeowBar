@@ -117,7 +117,7 @@ struct OnboardingView: View {
 
     private var privacyNotice: some View {
         Label {
-            Text("MeowBar uses the sign-in already stored by each provider's own CLI. It never asks for your password, never uploads credentials, and Claude numbers arrive only if you enable the status-line bridge below. The scan on this screen checks only whether the CLIs are installed — it does not read credential files.")
+            Text("MeowBar uses the sign-in already stored by each provider's own CLI. It never asks for your password and never uploads credentials. To tell when an agent is working, it checks local process/activity markers and small tails of provider transcripts; their contents stay on this Mac and are not saved. Claude numbers arrive only if you enable the status-line bridge below. The scan on this screen checks only whether the CLIs are installed — it does not read credential files.")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {

@@ -21,6 +21,8 @@ publicly visible behavior.
   exact byte count and SHA-256 before opening.
 - CI actions are pinned, workflow permissions are reduced and release assets
   include `version.json` and `MeowBar.dmg.sha256`.
+- The optional mobile companion no longer hardcodes personal hostnames or
+  user paths, and its unencrypted local-HTTP exposure is documented.
 
 ### Reliability
 
@@ -45,6 +47,8 @@ publicly visible behavior.
   routing. High-quota notifications apply the same strict freshness checks
   before naming an alternative.
 - Menu-bar window labels now show the real span for multi-day windows.
+- Onboarding discloses the local activity/transcript scanning used to detect
+  running agents.
 - Expanded privacy, security, architecture, contribution, issue and release
   documentation.
 

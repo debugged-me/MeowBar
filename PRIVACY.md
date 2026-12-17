@@ -56,6 +56,16 @@ These files are not intended to contain provider access tokens or account
 identity data. MeowBar settings are stored by macOS in the app's user-defaults
 domain.
 
+## Optional mobile widget export
+
+The repository also contains an optional, user-installed `mobile/sync.sh`
+companion. It copies quota percentages from the local cache into a web root so
+an iPhone Scriptable widget can read them through the user's own Apache/local
+HTTP server. That export contains no provider credentials or transcript
+contents, but it is world-readable on the local web server and the HTTP traffic
+is not encrypted. Use it only on a trusted network or through Tailscale, or do
+not install it. MeowBar itself does not start this exporter.
+
 ## Subprocesses and settings changes
 
 MeowBar can run:

@@ -4,7 +4,8 @@
 // 3. Lock screen → customize → add widget → Scriptable → pick "MeowBar"
 // Works on your home WiFi. Away from home? Use Tailscale to reach your Mac.
 
-const ENDPOINT = "http://Clarks-MacBook-Air.local/MeowBar/mobile/usage.json";
+// The setup page rewrites this placeholder to the Mac that served it.
+const ENDPOINT = "http://YOUR-MAC.local/MeowBar/mobile/usage.json";
 
 const fam = config.widgetFamily || "";
 const w = new ListWidget();
