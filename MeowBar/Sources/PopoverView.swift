@@ -65,24 +65,28 @@ struct PopoverView: View {
         return list
     }
 
+    // Slim rows: no header, no cards, no dividers between providers — the
+    // bold provider name is the only structure. One hairline sets the
+    // footer apart. The menu bar's status words carry "who's working".
     private var content: some View {
-        // One flat list, battery-menu style: hairlines between sections
-        // instead of a bordered card per provider.
-        VStack(alignment: .leading, spacing: 4) {
-            header
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(providers.enumerated()), id: \.offset) { i, usage in
-                hairline
                 ProviderBlock(usage: usage,
                               running: runningFlag(usage.name),
                               store: store,
                               expanded: expandedBinding(usage.name),
-                              delay: 0.04 + Double(i) * 0.05)
+                              delay: 0.03 + Double(i) * 0.04)
             }
-            hairline
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09))
+                .frame(height: 0.5)
+                .padding(.horizontal, 10)
             footer
         }
-        .padding(10)
-        .frame(width: 304)
+        .padding(.horizontal, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .frame(width: 296)
         .foregroundStyle(.primary)
         .onReceive(NotificationCenter.default.publisher(for: .init("meowbar.toggleProvider"))) { note in
             guard let s = note.object as? String, let n = Int(s),
@@ -116,51 +120,9 @@ struct PopoverView: View {
             })
     }
 
-    // MARK: Header — the cat plus the one line you'd read first
-
-    private var hairline: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10))
-            .frame(height: 0.5)
-            .padding(.horizontal, 10)
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(statusLine.color.opacity(colorScheme == .dark ? 0.16 : 0.10))
-                CatView(mood: catMood, size: 15, animating: store.popoverShown)
-                    .offset(x: 4)
-            }
-            .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(statusLine.text)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(statusLine.color)
-                    .lineLimit(1)
-                // The answer to "so what do I use instead?" — one quiet line
-                // under the headline, only when something is limited and
-                // another provider has fresh headroom.
-                if let alt = alternativeLine {
-                    Text(alt)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .lineLimit(1)
-                        .help("Quota data can lag. Confirm before switching.")
-                }
-            }
-            .accessibilityElement(children: .combine)
-            Spacer()
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
-    }
-
-    // "Codex has 86% left" when a provider is at or near its wall. Reuses the
-    // advisor's rules: stale, erroring or unknown data is never suggested.
+    // "Codex has 86% left" when a provider is at or near its wall — the
+    // answer to "so what do I use instead?". Reuses the advisor's rules:
+    // stale, erroring or unknown data is never suggested.
     private var alternativeLine: String? {
         guard let limited = providers
                 .filter({ ($0.worstUsed ?? 0) >= 90 })
@@ -170,62 +132,33 @@ struct PopoverView: View {
         return alt.unlimited ? "\(alt.name) is unlimited" : alt.summary
     }
 
-    // What the whole popover boils down to, worst news first.
-    private var statusLine: (text: String, color: Color) {
-        if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 100 }) {
-            // The one fact you opened this for: when you can work again.
-            let reset = u.blocker?.resetsAt.flatMap { $0 > Date() ? $0 : nil }
-            return ("\(u.name) maxed" + (reset.map { " · back \(Countdown.long(to: $0))" } ?? ""), .red)
-        }
-        if let u = providers.first(where: { ($0.worstUsed ?? 0) >= 90 }) {
-            let eta = u.displayTimeToEmpty
-            return ("\(u.name) near the limit" + (eta.map { " · out in ~\(Countdown.rough($0))" } ?? ""), .orange)
-        }
-        if let u = providers.first(where: { $0.action != nil }) {
-            return ("\(u.name) needs attention", .red)
-        }
-        if let until = store.celebrateUntil, until > Date() {
-            return ("Limits refreshed", successColor(colorScheme))
-        }
-        let running = [("Claude", store.claudeRunning), ("Codex", store.codexRunning),
-                       ("Devin", store.devinRunning)].filter(\.1)
-        if running.count == 1 { return ("\(running[0].0) is working", successColor(colorScheme)) }
-        if running.count > 1 { return ("\(running.count) agents working", successColor(colorScheme)) }
-        return ("All quiet", supportingText(colorScheme))
-    }
-
-    private var catMood: CatView.Mood {
-        if let until = store.celebrateUntil, until > Date() { return .celebrating }
-        if providers.contains(where: { ($0.worstUsed ?? 0) >= 90 }) { return .startled }
-        if store.claudeRunning || store.codexRunning || store.devinRunning { return .working }
-        return .napping
-    }
-
-    // MARK: Footer — freshness left, actions behind one gear
+    // MARK: Footer — one quiet line left, two bare icons right
 
     private var footer: some View {
-        HStack(spacing: 6) {
-            if let at = store.lastUpdated {
-                Text("Updated \(Countdown.ago(at))")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(supportingText(colorScheme))
-                    .textCase(.uppercase)
+        HStack(spacing: 2) {
+            Group {
+                if let alt = alternativeLine {
+                    Text(alt)
+                        .help("Quota data can lag. Confirm before switching.")
+                } else if let at = store.lastUpdated {
+                    Text("Updated \(Countdown.ago(at))")
+                }
             }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(supportingText(colorScheme))
+            .lineLimit(1)
             Spacer()
             Button { store.refresh(userInitiated: true) } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 22, height: 22)
-                    .background(Color.primary.opacity(0.07), in: .circle)
+                FooterIcon(systemName: "arrow.clockwise")
             }
             .buttonStyle(.plain)
-            .controlSize(.small)
             .help("Refresh now (r)")
+            .accessibilityLabel("Refresh")
             settingsMenu
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
         .padding(.top, 4)
-        .padding(.bottom, 2)
     }
 
     private var settingsMenu: some View {
@@ -252,21 +185,36 @@ struct PopoverView: View {
             Button("Quit MeowBar") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")
         } label: {
-            Image(systemName: "gearshape")
-                .font(.caption.weight(.semibold))
-                .frame(width: 22, height: 22)
-                .background(Color.primary.opacity(0.07), in: .circle)
+            FooterIcon(systemName: "gearshape")
                 .overlay(alignment: .topTrailing) {
                     if store.update != nil {
-                        Circle().fill(.red).frame(width: 5, height: 5).offset(x: 2.5, y: -2.5)
+                        Circle().fill(.red).frame(width: 5, height: 5).offset(x: -3, y: 3)
                     }
                 }
-                .padding(2)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Settings and updates (q to quit)")
+        .accessibilityLabel("Settings")
+    }
+}
+
+// A bare glyph with a hover wash — no resting circle.
+private struct FooterIcon: View {
+    let systemName: String
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(hovering ? Color.primary : supportingText(colorScheme))
+            .frame(width: 24, height: 24)
+            .background(Color.primary.opacity(hovering ? 0.08 : 0), in: .circle)
+            .contentShape(Circle())
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 
@@ -299,15 +247,10 @@ struct ProviderBlock: View {
         Bundle.main.image(forResource: usage.name.lowercased())
     }
 
-    // History needs metered windows; task stats need spans. Either unlocks
-    // the chevron — Devin has no windows but can still log tasks.
-    private var canExpand: Bool { (usage.hasData || hasTodayTasks) && store != nil }
-
-    private var hasTodayTasks: Bool {
-        guard let store else { return false }
-        return store.taskStart[usage.name] != nil
-            || TaskStats.today(store.taskSpans, provider: usage.name).count > 0
-    }
+    // History needs metered windows. Devin has none; its task line is
+    // always on screen, so it has nothing to expand into.
+    private var canExpand: Bool { usage.hasData && store != nil }
+    private var isExpanded: Bool { expanded.wrappedValue && canExpand }
 
     // Right-click → jump into the tool: CLIs land in Terminal, Devin opens its app.
     private var openAction: ProviderAction? {
@@ -331,16 +274,14 @@ struct ProviderBlock: View {
         return Countdown.compact(to: Date().addingTimeInterval(secs))
     }
 
-    // " · 5h" / " · 7d" — the span suffix an extra window's row title carries.
-    private func extraSpanSuffix(_ w: UsageWindow) -> String {
-        guard let s = w.windowSeconds else { return "" }
-        return s >= 86400 ? " · \(Int(s / 86400))d" : " · \(Int(s / 3600))h"
+    // Row labels are short ("5h", "7d"); the spoken form stays descriptive.
+    private func span(_ w: UsageWindow?, fallback: String) -> String {
+        guard let s = w?.windowSeconds else { return fallback }
+        return s >= 86400 ? "\(Int(s / 86400))d" : "\(Int(s / 3600))h"
     }
 
     // "working 4 min · burned 3% · 2 tasks today" / "3 tasks · 1h24m today ·
-    // last burned 4%" — nil when there's nothing to say. Kept short: the
-    // running chip already carries the live duration, and the +N chip covers
-    // the whole day's burn, so this line stays under the 304pt popover.
+    // last burned 4%" — nil when there's nothing to say.
     private var taskLine: String? {
         guard let store else { return nil }
         let (count, secs) = TaskStats.today(store.taskSpans, provider: usage.name)
@@ -367,7 +308,7 @@ struct ProviderBlock: View {
         // Devin has no metered windows — give the row something to say: when
         // the last agent turn happened, read from its session log.
         if usage.name == "Devin", !usage.hasData, !running, let at = store.devinLastActive {
-            return "Last active \(Countdown.ago(at))"
+            return "last active \(Countdown.ago(at))"
         }
         return nil
     }
@@ -397,110 +338,16 @@ struct ProviderBlock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            // header: icon + name (› opens history) + running/stale …… plan pill
-            HStack(spacing: 6) {
-                if let icon = providerIcon {
-                    Image(nsImage: icon).renderingMode(.template)
-                        .resizable().aspectRatio(contentMode: .fit)
-                        .frame(width: 12, height: 12)
-                        .foregroundStyle(brandColor)
-                        .frame(width: 22, height: 22)
-                        .background(brandColor.opacity(colorScheme == .dark ? 0.17 : 0.10), in: .circle)
-                        .accessibilityHidden(true)
-                }
-                let name = Text(usage.name).font(.subheadline.weight(.bold))
-                    .foregroundStyle(.primary).lineLimit(1)
-                if canExpand {
-                    Button {
-                        withAnimation(reduceMotion ? nil : PopoverMotion.resize) {
-                            expanded.wrappedValue.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            name
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(supportingText(colorScheme))
-                                .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(expanded.wrappedValue ? "Hide history" : "Show the last 7 days")
-                    .accessibilityLabel("\(usage.name), \(stateDescription)")
-                    .accessibilityValue(expanded.wrappedValue ? "expanded" : "collapsed")
-                    .accessibilityHint(expanded.wrappedValue ? "Hide task timing and history" : "Show task timing and the last 7 days")
-                } else {
-                    name
-                }
-                if running {
-                    // A still dot: the cat is the one live animation, and the
-                    // duration lives in the expanded card's "working 4 min".
-                    HStack(spacing: 3) {
-                        Circle().fill(successColor(colorScheme)).frame(width: 4.5, height: 4.5)
-                        Text("running")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(successColor(colorScheme))
-                            .lineLimit(1)
-                    }
-                } else if usage.isStale, Date().timeIntervalSince(usage.fetchedAt) >= 60 {
-                    Label(Countdown.ago(usage.fetchedAt), systemImage: "clock")
-                        .labelStyle(.titleAndIcon)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .help("Last numbers MeowBar got — it keeps retrying")
-                        .accessibilityLabel("Stale data from \(Countdown.ago(usage.fetchedAt))")
-                }
-                // Hidden while running — the running chip takes its slot, and
-                // the burn is in the dropdown anyway; keeps the plan pill uncut.
-                if !running, let today = UsageHistory.dailyBurn(store?.history[usage.name] ?? [], days: 1).last,
-                   today >= 0.5 {
-                    Text("+\(Int(today.rounded())) today")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .help("Points of the limit burned today")
-                }
-                Spacer()
-                if usage.note != nil || usage.noteAccent != nil {
-                    HStack(spacing: 3) {
-                        if let note = usage.note {
-                            Text(note).foregroundStyle(.primary)
-                        }
-                        if let accent = usage.noteAccent {
-                            Text(accent).foregroundStyle(successColor(colorScheme))
-                        }
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(.thinMaterial, in: .capsule)
-                    .overlay {
-                        Capsule().strokeBorder(brandColor.opacity(0.46), lineWidth: 0.75)
-                    }
-                }
-            }
+            headerRow
 
-            // Devin has no metered windows — give the row something to say:
-            // when the last agent turn happened, read from its session log.
-            if usage.name == "Devin", !usage.hasData, !running,
-               let at = store?.devinLastActive {
-                Text("Last active \(Countdown.ago(at))")
+            // Devin's task line is its whole story, so it is always shown;
+            // the others keep theirs behind the name, with the history.
+            if usage.name == "Devin" || isExpanded, let line = taskLine {
+                Text(line)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(supportingText(colorScheme))
-            }
-
-            if expanded.wrappedValue && canExpand {
-                // Today's work: "3 tasks · 1h24m · last burned 4%".
-                if let line = taskLine {
-                    Text(line)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .lineLimit(1)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                }
-                if usage.hasData {
-                    HistoryStrip(samples: store?.history[usage.name] ?? [], tint: brandColor)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                }
+                    .lineLimit(1)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
 
             if let err = usage.error {
@@ -516,21 +363,19 @@ struct ProviderBlock: View {
                     }
                     .controlSize(.small)
                 } else {
-                    // Transient states (rate limits, retries) read as
-                    // information: a one-line ⓘ notice while collapsed, the
-                    // full note on expand — or always, when it's all the card has.
-                    Label(err, systemImage: "info.circle")
-                        .font(.caption.weight(.medium))
+                    // Transient states (retries, backoff) are information,
+                    // not alarms: one muted line, full text on hover.
+                    Text(err)
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(supportingText(colorScheme))
-                        .lineLimit(canExpand && !expanded.wrappedValue ? 1 : nil)
+                        .lineLimit(isExpanded ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(err)
                 }
             }
 
             if let estimate = usage.estimatedSessionReset, estimate > Date() {
-                Label("clock started · estimated reset in \(Countdown.compact(to: estimate))",
-                      systemImage: "clock")
+                Text("clock started · resets in about \(Countdown.compact(to: estimate))")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(supportingText(colorScheme))
                     .help("MeowBar's one-word Claude prompt started a new 5-hour window. Exact usage appears after Claude Code pushes fresh quota data.")
@@ -538,32 +383,44 @@ struct ProviderBlock: View {
 
             let unlimited = usage.noteAccent == "unlimited" && !usage.hasData
             if !unlimited && (usage.hasData || usage.error == nil) {
-                let detailed = expanded.wrappedValue && canExpand
-                let sessionLabel = usage.name == "Devin" ? "Daily · 24h" : "Session · 5h"
+                let detailed = isExpanded
+                let isDevin = usage.name == "Devin"
                 // A maxed window decides when you can work again. While it
                 // holds, the provider's other windows are beside the point:
-                // they shrink to one muted line rather than show a big
-                // "86% left" you can't actually use.
+                // they shrink to one muted line.
                 let wall = blockingWindow
-                WindowRow(provider: usage.name, title: sessionLabel, w: usage.session,
-                          clockStarting: usage.name == "Claude" && store?.clockStarting == true,
-                          animating: store?.popoverShown == true, detailed: detailed,
-                          sidelined: wall != nil && usage.session != wall)
-                WindowRow(provider: usage.name, title: "Weekly · 7d", w: usage.weekly,
-                          animating: store?.popoverShown == true, detailed: detailed,
-                          sidelined: wall != nil && usage.weekly != wall)
-                ForEach(usage.extras ?? [], id: \.label) { e in
+                VStack(alignment: .leading, spacing: 8) {
                     WindowRow(provider: usage.name,
-                              title: e.label + extraSpanSuffix(e.window),
-                              w: e.window,
+                              title: isDevin ? "Daily" : "Session",
+                              short: span(usage.session, fallback: isDevin ? "24h" : "5h"),
+                              w: usage.session,
+                              clockStarting: usage.name == "Claude" && store?.clockStarting == true,
                               animating: store?.popoverShown == true, detailed: detailed,
-                              sidelined: wall != nil && e.window != wall)
+                              sidelined: wall != nil && usage.session != wall)
+                    WindowRow(provider: usage.name, title: "Weekly",
+                              short: span(usage.weekly, fallback: "7d"),
+                              w: usage.weekly,
+                              animating: store?.popoverShown == true, detailed: detailed,
+                              sidelined: wall != nil && usage.weekly != wall)
+                    ForEach(usage.extras ?? [], id: \.label) { e in
+                        WindowRow(provider: usage.name, title: e.label,
+                                  short: span(e.window, fallback: "7d"), tag: e.label,
+                                  w: e.window,
+                                  animating: store?.popoverShown == true, detailed: detailed,
+                                  sidelined: wall != nil && e.window != wall)
+                    }
                 }
+            }
+
+            if isExpanded {
+                HistoryStrip(samples: store?.history[usage.name] ?? [], tint: brandColor)
+                    .padding(.top, 2)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(hovering ? (colorScheme == .dark ? 0.06 : 0.04) : 0),
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(hovering ? (colorScheme == .dark ? 0.05 : 0.035) : 0),
                     in: .rect(cornerRadius: 10))
         .contextMenu {
             if let action = openAction {
@@ -576,13 +433,83 @@ struct ProviderBlock: View {
             }
         }
         .opacity(appeared ? 1 : 0)
-        .offset(y: appeared ? 0 : 5)
+        .offset(y: appeared ? 0 : 4)
         .onAppear { if store?.popoverShown ?? true { replayEntrance() } else { appeared = true } }
         .onChange(of: store?.popoverShown ?? false) { _, shown in
             if shown { replayEntrance() } else { appeared = false }
         }
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+    }
+
+    // icon · name (› history) · running ……………… plan
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            if let icon = providerIcon {
+                Image(nsImage: icon).renderingMode(.template)
+                    .resizable().aspectRatio(contentMode: .fit)
+                    .frame(width: 13, height: 13)
+                    .foregroundStyle(brandColor)
+                    .accessibilityHidden(true)
+            }
+            let name = Text(usage.name).font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary).lineLimit(1)
+            if canExpand {
+                Button {
+                    withAnimation(reduceMotion ? nil : PopoverMotion.resize) {
+                        expanded.wrappedValue.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        name
+                        // Quiet until you reach for it: the chevron shows on
+                        // hover and while open.
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(supportingText(colorScheme))
+                            .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
+                            .opacity(hovering || expanded.wrappedValue ? 1 : 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(expanded.wrappedValue ? "Hide history" : "Show today and the last 7 days")
+                .accessibilityLabel("\(usage.name), \(stateDescription)")
+                .accessibilityValue(expanded.wrappedValue ? "expanded" : "collapsed")
+                .accessibilityHint(expanded.wrappedValue ? "Hide task timing and history" : "Show task timing and the last 7 days")
+            } else {
+                name
+                    .accessibilityLabel("\(usage.name), \(stateDescription)")
+            }
+            if running {
+                HStack(spacing: 4) {
+                    Circle().fill(successColor(colorScheme)).frame(width: 5, height: 5)
+                    Text("running")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(successColor(colorScheme))
+                        .lineLimit(1)
+                }
+            } else if usage.isStale, Date().timeIntervalSince(usage.fetchedAt) >= 60 {
+                Text(Countdown.ago(usage.fetchedAt))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(supportingText(colorScheme))
+                    .help("Last numbers MeowBar got — it keeps retrying")
+                    .accessibilityLabel("Stale data from \(Countdown.ago(usage.fetchedAt))")
+            }
+            Spacer(minLength: 4)
+            if usage.note != nil || usage.noteAccent != nil {
+                HStack(spacing: 3) {
+                    if let note = usage.note {
+                        Text(note).foregroundStyle(supportingText(colorScheme))
+                    }
+                    if let accent = usage.noteAccent {
+                        Text(accent).foregroundStyle(successColor(colorScheme))
+                    }
+                }
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+            }
+        }
     }
 
     // Brief rise-and-fade when the popover opens; each block waits a touch
@@ -593,7 +520,7 @@ struct ProviderBlock: View {
             return
         }
         appeared = false
-        withAnimation(.easeOut(duration: 0.26).delay(delay)) { appeared = true }
+        withAnimation(.easeOut(duration: 0.24).delay(delay)) { appeared = true }
     }
 }
 
@@ -731,9 +658,16 @@ private struct Sparkline: View {
     }
 }
 
+// One limit as a single slim line — "5h ━━━━━──── 80% left" — with its
+// reset countdown (and a pace warning, when there is one) underneath.
 struct WindowRow: View {
     var provider: String = ""
+    // Spoken name ("Session"); `short` is what the row shows ("5h").
     let title: String
+    var short: String = ""
+    // Names a model-specific limit ("Sonnet") in the line under the bar,
+    // so the label column can stay as narrow as "5h".
+    var tag: String? = nil
     let w: UsageWindow?
     var clockStarting = false
     var animating = true
@@ -746,7 +680,18 @@ struct WindowRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var spokenTitle: String { title.replacingOccurrences(of: " · ", with: ", ") }
+    // Label column: just wide enough for "24h", so every bar starts at the
+    // same x and the rows read as a column.
+    static let labelWidth: CGFloat = 22
+    static let gap: CGFloat = 8
+
+    private var label: some View {
+        Text(short.isEmpty ? title : short)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(supportingText(colorScheme))
+            .lineLimit(1)
+            .frame(width: Self.labelWidth, alignment: .leading)
+    }
 
     var body: some View {
         if let w, w.isUnknown() {
@@ -754,102 +699,118 @@ struct WindowRow: View {
             // Say the value is unknown instead of letting stale percentages or
             // a perpetual "resetting now" masquerade as live quota data.
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .lastTextBaseline) {
-                    Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
+                HStack(spacing: Self.gap) {
+                    label
                     Spacer()
                     Text("unknown")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(supportingText(colorScheme))
                 }
-                Text("reset passed · waiting for fresh numbers")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(supportingText(colorScheme))
+                subline((tag.map { "\($0) · " } ?? "") + "reset passed · waiting for fresh numbers", trailing: "")
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(spokenTitle): quota unknown, waiting for fresh data")
+            .accessibilityLabel("\(provider) \(title): quota unknown, waiting for fresh data")
         } else if let w, sidelined {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
+            HStack(spacing: Self.gap) {
+                label
                 Spacer()
-                Text("\(Int(max(0, 100 - w.usedPercent)))% left · on hold")
+                Text((tag.map { "\($0) · " } ?? "") + "\(Int(max(0, 100 - w.usedPercent)))% left · on hold")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(supportingText(colorScheme))
                     .monospacedDigit()
             }
             .help("Another limit is maxed, so this one can't be used until that resets")
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(spokenTitle): \(Int(max(0, 100 - w.usedPercent))) percent left, on hold until the maxed limit resets")
+            .accessibilityLabel("\(provider) \(title): \(Int(max(0, 100 - w.usedPercent))) percent left, on hold until the maxed limit resets")
         } else if let w {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .lastTextBaseline) {
-                    Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
-                    Spacer()
-                    trailing
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: Self.gap) {
+                    label
+                    bar(w)
+                    trailing(w)
+                        .frame(minWidth: 64, alignment: .trailing)
                 }
-                // Custom capsule bar — ProgressView.tint is neutralized inside
-                // the glass popover on macOS 26 and renders gray regardless.
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.10))
-                        Capsule().fill(barColor)
-                            .frame(width: max(0, geo.size.width * min(w.usedPercent, 100) / 100))
-                            .animation(animating && !reduceMotion ? .spring(duration: 0.5, bounce: 0.15) : nil,
-                                       value: w.usedPercent)
-                        // Even-pace marker: where usage would sit if burned
-                        // evenly. Fill past it = ahead of pace.
-                        if w.usedPercent < 100, let f = w.elapsedFraction(), f > 0.02, f < 0.98 {
-                            Capsule().fill(Color.primary.opacity(0.55))
-                                .frame(width: 2, height: 10)
-                                .offset(x: geo.size.width * f - 1)
-                        }
-                    }
-                }
-                .frame(height: 6)
-                .help(paceHelp)
-                if !bottomText.isEmpty || !verdict.isEmpty {
-                    HStack {
-                        Text(bottomText).font(.caption2.weight(.medium))
-                            .foregroundStyle(w.usedPercent >= 100 ? Color.primary : supportingText(colorScheme))
-                            .lineLimit(1)
-                            .help(resetHelp)
-                        Spacer()
-                        Text(verdict).font(.caption2.weight(.medium)).foregroundStyle(verdictColor)
-                            .lineLimit(1)
-                            .help("A guess from your pace so far in this window — it changes as you work")
-                    }
+                let under = [tag, bottomText.isEmpty ? nil : bottomText]
+                    .compactMap { $0 }.joined(separator: " · ")
+                if !under.isEmpty || !verdict.isEmpty {
+                    subline(under, trailing: verdict)
                 }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(w.usedPercent >= 100
-                ? "\(provider) \(spokenTitle): blocked. \(bottomText)."
-                : "\(provider) \(spokenTitle): \(Int(max(0, 100 - w.usedPercent))) percent left. \(bottomText). \(w.paceVerdict())")
+                ? "\(provider) \(title): blocked. \(bottomText)."
+                : "\(provider) \(title): \(Int(max(0, 100 - w.usedPercent))) percent left. \(bottomText). \(w.paceVerdict())")
         } else {
-            HStack {
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(supportingText(colorScheme))
+            HStack(spacing: Self.gap) {
+                label
                 Spacer()
                 Text("—").font(.caption).foregroundStyle(supportingText(colorScheme))
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(provider) \(spokenTitle): no quota window reported")
+            .accessibilityLabel("\(provider) \(title): no quota window reported")
         }
+    }
+
+    // Reset (left, under the bar) and pace warning (right).
+    private func subline(_ text: String, trailing: String) -> some View {
+        HStack(spacing: 6) {
+            Text(text)
+                .foregroundStyle(w.map { $0.usedPercent >= 100 } == true ? Color.primary : supportingText(colorScheme))
+                .help(resetHelp)
+            Spacer(minLength: 4)
+            if !trailing.isEmpty {
+                Text(trailing)
+                    .foregroundStyle(verdictColor)
+                    .help("A guess from your pace so far in this window — it changes as you work")
+            }
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        .padding(.leading, Self.labelWidth + Self.gap)
+    }
+
+    // Custom capsule bar — ProgressView.tint is neutralized inside the
+    // glass popover on macOS 26 and renders gray regardless.
+    private func bar(_ w: UsageWindow) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+                Capsule().fill(barColor)
+                    .frame(width: max(0, geo.size.width * min(w.usedPercent, 100) / 100))
+                    .animation(animating && !reduceMotion ? .spring(duration: 0.5, bounce: 0.15) : nil,
+                               value: w.usedPercent)
+                // Even-pace marker: where usage would sit if burned evenly.
+                // Fill past it = ahead of pace.
+                if w.usedPercent < 100, let f = w.elapsedFraction(), f > 0.02, f < 0.98 {
+                    Capsule().fill(Color.primary.opacity(0.45))
+                        .frame(width: 1.5, height: 8)
+                        .offset(x: geo.size.width * f - 0.75)
+                }
+            }
+            .frame(height: 4)
+            .frame(maxHeight: .infinity)
+        }
+        .frame(height: 8)
+        .help(paceHelp)
     }
 
     // The glance-number: how much is LEFT. A maxed window has nothing left
     // to count, so it says so in words; the reset moves to the line below.
     @ViewBuilder
-    private var trailing: some View {
-        if let w, w.usedPercent >= 100 {
+    private func trailing(_ w: UsageWindow) -> some View {
+        if w.usedPercent >= 100 {
             Text("Blocked")
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.red)
-        } else if let w {
+        } else {
             (Text("\(Int(max(0, 100 - w.usedPercent)))%")
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(numberColor)
                 + Text(" left")
-                .font(.caption2.weight(.medium))
+                .font(.caption2)
                 .foregroundStyle(supportingText(colorScheme)))
             .monospacedDigit()
+            .lineLimit(1)
             .contentTransition(.numericText())
             .animation(animating && !reduceMotion ? .easeOut(duration: 0.35) : nil,
                        value: w.usedPercent)
@@ -888,7 +849,7 @@ struct WindowRow: View {
     }
 
     private var neutralFill: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.62 : 0.50)
+        Color.primary.opacity(colorScheme == .dark ? 0.55 : 0.42)
     }
 
     // A pace forecast is a heads-up, not an alarm: amber, until the window

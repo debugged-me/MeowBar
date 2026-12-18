@@ -8,6 +8,8 @@ import UserNotifications
 enum UsageError: LocalizedError {
     case noCredentials(String), http(Int, String), refreshFailed(String)
     case actionable(String, ProviderAction?)
+    // A local tool started but gave no usable answer; worth a retry.
+    case noAnswer(String)
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +17,7 @@ enum UsageError: LocalizedError {
         case .http(let code, let hint): return "HTTP \(code). \(hint)"
         case .refreshFailed(let hint): return hint
         case .actionable(let hint, _): return hint
+        case .noAnswer(let hint): return hint
         }
     }
 
@@ -69,16 +72,6 @@ private func jsonDict(_ data: Data) -> [String: Any] {
 
 // MARK: - CLI discovery and process execution
 
-private func cliEnvironment(for binary: String? = nil) -> [String: String] {
-    var env = ProcessInfo.processInfo.environment
-    var dirs: [String] = []
-    if let binary { dirs.append((binary as NSString).deletingLastPathComponent) }
-    dirs += ["/opt/homebrew/bin", "/usr/local/bin"]
-    dirs.append(env["PATH"] ?? "/usr/bin:/bin")
-    env["PATH"] = dirs.joined(separator: ":")
-    return env
-}
-
 private func runProcess(_ launch: String, _ args: [String], timeout: TimeInterval = 30,
                         cliPathEnvironment: Bool = false) -> (Int32, String) {
     let p = Process()
@@ -91,8 +84,9 @@ private func runProcess(_ launch: String, _ args: [String], timeout: TimeInterva
 
 // GUI apps inherit a minimal PATH, so `which` alone misses CLIs installed via
 // brew/npm/nvm/volta/asdf/mise/fnm. Search PATH plus the usual manager dirs
-// (including versioned subdirs for nvm/fnm/mise).
-func cliPath(_ name: String) -> String? {
+// (including versioned subdirs for nvm/fnm/mise): every directory a CLI (or the node runtime an npm-installed CLI needs) may
+// live in. A menu bar app launched at login gets PATH=/usr/bin:/bin:… only.
+private func cliSearchDirs() -> [String] {
     let home = NSHomeDirectory()
     var dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
         .split(separator: ":").map(String.init)
@@ -111,10 +105,47 @@ func cliPath(_ name: String) -> String? {
             dirs.append("\(base)/\(v)/bin")
         }
     }
-    for d in dirs where fm.isExecutableFile(atPath: d + "/" + name) {
-        return d + "/" + name
+    var seen = Set<String>()
+    return dirs.filter { !$0.isEmpty && seen.insert($0).inserted }
+}
+
+// A `#!` script (npm installs are `#!/usr/bin/env node`) needs an
+// interpreter on PATH; a native binary doesn't.
+private func isScript(_ path: String) -> Bool {
+    guard let h = FileHandle(forReadingAtPath: path) else { return false }
+    defer { try? h.close() }
+    return (try? h.read(upToCount: 2)) == Data("#!".utf8)
+}
+
+// Every install of `name`, one per real file, native binaries first. A stale
+// npm copy in /opt/homebrew/bin used to shadow the native Codex in
+// ~/.local/bin, and died at once without node on the GUI's PATH.
+func cliCandidates(_ name: String) -> [String] {
+    let fm = FileManager.default
+    var seen = Set<String>(), found: [(path: String, script: Bool)] = []
+    for d in cliSearchDirs() {
+        let p = d + "/" + name
+        guard fm.isExecutableFile(atPath: p) else { continue }
+        let real = (p as NSString).resolvingSymlinksInPath
+        guard seen.insert(real).inserted else { continue }
+        found.append((p, isScript(real)))
     }
-    return nil
+    return found.filter { !$0.script }.map(\.path) + found.filter(\.script).map(\.path)
+}
+
+func cliPath(_ name: String) -> String? { cliCandidates(name).first }
+
+// Environment for a spawned CLI: the GUI's PATH plus every place node and
+// friends may live, so script installs can find their interpreter.
+func cliEnvironment(for bin: String) -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    let real = (bin as NSString).resolvingSymlinksInPath
+    let dirs = [(bin as NSString).deletingLastPathComponent,
+                (real as NSString).deletingLastPathComponent] + cliSearchDirs()
+    var seen = Set<String>()
+    env["PATH"] = (dirs + ["/bin", "/usr/sbin", "/sbin"])
+        .filter { seen.insert($0).inserted }.joined(separator: ":")
+    return env
 }
 
 // MARK: - Provider-local credential discovery (read-only)
@@ -879,11 +910,18 @@ enum UsageService {
     // app-server returns richer data than the old HTTP endpoint: auth method
     // (chatgpt vs api-key), planType, per-limit maps, credit info.
     private static func codexViaAppServer() async throws -> ProviderUsage {
-        guard let bin = cliPath("codex") else {
+        let bins = cliCandidates("codex")
+        guard !bins.isEmpty else {
             throw UsageError.actionable("Codex isn't installed on this Mac", nil)
         }
+        // Several installs can coexist (native + an old npm copy). Use the
+        // first that answers; report the first failure if none do.
         let rpc = try await Task.detached(priority: .utility) { () throws -> [Int: [String: Any]] in
-            try CodexRPC.run(binary: bin)
+            var firstError: Error?
+            for bin in bins {
+                do { return try CodexRPC.run(binary: bin) } catch { firstError = firstError ?? error }
+            }
+            throw firstError ?? UsageError.noAnswer("Codex didn't answer")
         }.value
         var u = ProviderUsage(name: "Codex")
         if let errMsg = (rpc[2]?["error"] as? [String: Any])?["message"] as? String
@@ -900,7 +938,7 @@ enum UsageService {
         }
         guard let acctRes = rpc[2]?["result"] as? [String: Any],
               let rlRes = rpc[3]?["result"] as? [String: Any] else {
-            throw UsageError.http(0, "Codex didn't answer")
+            throw UsageError.noAnswer("Codex didn't answer")
         }
         let account = acctRes["account"] as? [String: Any]
         if let account, let type = account["type"] as? String, type != "chatgpt" {
@@ -1423,10 +1461,7 @@ extension UsageService {
                        "--disable-slash-commands", "--output-format", "text"]
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
         // GUI apps get a minimal PATH; an npm-installed `claude` needs node.
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = ((bin as NSString).deletingLastPathComponent) + ":/opt/homebrew/bin:/usr/local/bin:"
-            + (env["PATH"] ?? "/usr/bin:/bin")
-        p.environment = env
+        p.environment = cliEnvironment(for: bin)
         var pid: Int32 = 0
         let (status, reply) = ProcessRunner.run(p, timeout: 90) {
             pid = $0
@@ -1435,6 +1470,18 @@ extension UsageService {
         meowbarSpawned.remove(pid)
         return status == 0 && !reply.isEmpty
     }
+}
+
+// "Codex didn't answer" plus the one fact that explains it, when stderr has it.
+private func codexFailureHint(_ stderr: String) -> String {
+    let lower = stderr.lowercased()
+    if lower.contains("node: no such file") || lower.contains("env: node") {
+        return "Codex needs Node.js, which this Mac's apps can't find. Install the native Codex instead."
+    }
+    let last = stderr.split(whereSeparator: \.isNewline).last.map(String.init)?
+        .trimmingCharacters(in: .whitespaces) ?? ""
+    guard !last.isEmpty else { return "Codex didn't answer. Retrying shortly." }
+    return "Codex didn't answer: " + SecretRedactor.redact(String(last.prefix(90)))
 }
 
 private enum CodexRPC {
@@ -1453,7 +1500,12 @@ private enum CodexRPC {
         p.arguments = ["app-server"]
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        // npm installs need node; the GUI's PATH doesn't have it.
+        p.environment = cliEnvironment(for: binary)
+        // Keep the tail of stderr so a failure can say why, in words.
+        let errPipe = Pipe()
+        p.standardError = errPipe
+        var errTail = Data()
 
         let stdin = inPipe.fileHandleForWriting
         // Throwing write: a server that died mid-session is an error, not a
@@ -1492,10 +1544,21 @@ private enum CodexRPC {
             }
             if responses[2] != nil, responses[3] != nil { finished = true; done.signal() }
         }
+        errPipe.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData
+            lock.lock(); defer { lock.unlock() }
+            guard !chunk.isEmpty, !finished else { return }
+            errTail = (errTail + chunk).suffix(2048)
+        }
+        func closeErr() {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? errPipe.fileHandleForReading.close()
+        }
 
         do { try p.run() } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             try? outPipe.fileHandleForReading.close()
+            closeErr()
             try? stdin.close()
             throw UsageError.noCredentials("Couldn't start Codex: \(error.localizedDescription)")
         }
@@ -1509,6 +1572,7 @@ private enum CodexRPC {
             outPipe.fileHandleForReading.readabilityHandler = nil
             try? outPipe.fileHandleForReading.close()
             lock.unlock()
+            closeErr()
             // EOF is the documented way for a stdio server to finish. Give it
             // a brief grace period, then escalate so a wedged server can never
             // become a permanent child process.
@@ -1535,9 +1599,10 @@ private enum CodexRPC {
         _ = done.wait(timeout: .now() + 10)
         lock.lock()
         let result = responses
+        let stderrText = String(decoding: errTail, as: UTF8.self)
         lock.unlock()
         guard result[2] != nil, result[3] != nil else {
-            throw UsageError.http(0, "Codex didn't answer")
+            throw UsageError.noAnswer(codexFailureHint(stderrText))
         }
         return result
     }
