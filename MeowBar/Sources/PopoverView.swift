@@ -65,22 +65,20 @@ struct PopoverView: View {
         return list
     }
 
-    // Slim rows: no header, no cards, no dividers between providers — the
-    // bold provider name is the only structure. One hairline sets the
-    // footer apart. The menu bar's status words carry "who's working".
+    // Slim rows: no header, no cards — a hairline between providers and
+    // one above the footer is all the structure. The menu bar's status
+    // words carry "who's working".
     private var content: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(Array(providers.enumerated()), id: \.offset) { i, usage in
+                if i > 0 { hairline }
                 ProviderBlock(usage: usage,
                               running: runningFlag(usage.name),
                               store: store,
                               expanded: expandedBinding(usage.name),
                               delay: 0.03 + Double(i) * 0.04)
             }
-            Rectangle()
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09))
-                .frame(height: 0.5)
-                .padding(.horizontal, 10)
+            hairline
             footer
         }
         .padding(.horizontal, 6)
@@ -101,6 +99,13 @@ struct PopoverView: View {
                 }
             }
         }
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08))
+            .frame(height: 0.5)
+            .padding(.horizontal, 10)
     }
 
     private func runningFlag(_ name: String) -> Bool {
@@ -137,7 +142,9 @@ struct PopoverView: View {
     private var footer: some View {
         HStack(spacing: 2) {
             Group {
-                if let alt = alternativeLine {
+                if store.refreshInFlight {
+                    Text("Updating…")
+                } else if let alt = alternativeLine {
                     Text(alt)
                         .help("Quota data can lag. Confirm before switching.")
                 } else if let at = store.lastUpdated {
@@ -149,9 +156,14 @@ struct PopoverView: View {
             .lineLimit(1)
             Spacer()
             Button { store.refresh(userInitiated: true) } label: {
-                FooterIcon(systemName: "arrow.clockwise")
+                if store.refreshInFlight {
+                    ProgressView().controlSize(.mini).frame(width: 24, height: 24)
+                } else {
+                    FooterIcon(systemName: "arrow.clockwise")
+                }
             }
             .buttonStyle(.plain)
+            .disabled(store.refreshInFlight)
             .help("Refresh now (r)")
             .accessibilityLabel("Refresh")
             settingsMenu
@@ -274,6 +286,13 @@ struct ProviderBlock: View {
         return Countdown.compact(to: Date().addingTimeInterval(secs))
     }
 
+    // "running · 12m" — how long the current task has gone, when known.
+    private var runningText: String {
+        guard let st = store?.taskStart[usage.name] else { return "running" }
+        let secs = Date().timeIntervalSince(st)
+        return secs < 60 ? "running" : "running · \(Countdown.compact(to: Date().addingTimeInterval(secs)))"
+    }
+
     // Row labels are short ("5h", "7d"); the spoken form stays descriptive.
     private func span(_ w: UsageWindow?, fallback: String) -> String {
         guard let s = w?.windowSeconds else { return fallback }
@@ -365,12 +384,23 @@ struct ProviderBlock: View {
                 } else {
                     // Transient states (retries, backoff) are information,
                     // not alarms: one muted line, full text on hover.
-                    Text(err)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(supportingText(colorScheme))
-                        .lineLimit(isExpanded ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(err)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(err)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(supportingText(colorScheme))
+                            .lineLimit(isExpanded ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(err)
+                        Spacer(minLength: 0)
+                        if let store {
+                            Button("Retry") { store.refresh(userInitiated: true) }
+                                .buttonStyle(.plain)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .disabled(store.refreshInFlight)
+                                .help("Ask \(usage.name) again now")
+                        }
+                    }
                 }
             }
 
@@ -484,7 +514,7 @@ struct ProviderBlock: View {
             if running {
                 HStack(spacing: 4) {
                     Circle().fill(successColor(colorScheme)).frame(width: 5, height: 5)
-                    Text("running")
+                    Text(runningText)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(successColor(colorScheme))
                         .lineLimit(1)
@@ -677,6 +707,8 @@ struct WindowRow: View {
     // Another window of the same provider is maxed. This one can't be used
     // until that resets, so it collapses to a single muted line.
     var sidelined = false
+    // While the pointer is on the row, the countdown becomes a clock time.
+    @State private var hovering = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -736,6 +768,8 @@ struct WindowRow: View {
                     subline(under, trailing: verdict)
                 }
             }
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(w.usedPercent >= 100
                 ? "\(provider) \(title): blocked. \(bottomText)."
@@ -787,7 +821,7 @@ struct WindowRow: View {
                         .offset(x: geo.size.width * f - 0.75)
                 }
             }
-            .frame(height: 4)
+            .frame(height: 5)
             .frame(maxHeight: .infinity)
         }
         .frame(height: 8)
@@ -800,11 +834,11 @@ struct WindowRow: View {
     private func trailing(_ w: UsageWindow) -> some View {
         if w.usedPercent >= 100 {
             Text("Blocked")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(.red)
         } else {
             (Text("\(Int(max(0, 100 - w.usedPercent)))%")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(numberColor)
                 + Text(" left")
                 .font(.caption2)
@@ -822,7 +856,7 @@ struct WindowRow: View {
         guard let w else { return "" }
         if w.usedPercent >= 100 {
             guard let reset = w.resetsAt, reset > Date() else { return "resetting now" }
-            return "back \(Countdown.long(to: reset))"
+            return hovering ? "back \(clockTime(reset))" : "back \(Countdown.long(to: reset))"
         }
         return resetText
     }
@@ -870,7 +904,15 @@ struct WindowRow: View {
             return (w?.usedPercent ?? 0) == 0 ? "starts on first message" : ""
         }
         if reset <= Date() { return "resetting now" }
-        return "resets \(Countdown.long(to: reset))"
+        return hovering ? "resets \(clockTime(reset))" : "resets \(Countdown.long(to: reset))"
+    }
+
+    // "at 1:12 PM" today, "tomorrow 9:00 AM", else "Tue 1:12 PM".
+    private func clockTime(_ d: Date) -> String {
+        let time = d.formatted(date: .omitted, time: .shortened)
+        if Calendar.current.isDateInToday(d) { return "at \(time)" }
+        if Calendar.current.isDateInTomorrow(d) { return "tomorrow \(time)" }
+        return "\(d.formatted(.dateTime.weekday(.abbreviated))) \(time)"
     }
 
     // Exact reset time on hover: "Resets at 1:12 PM" / "Resets Tue at 1:12 PM".

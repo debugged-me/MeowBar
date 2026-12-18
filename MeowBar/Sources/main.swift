@@ -198,7 +198,8 @@ final class UsageStore: ObservableObject {
 
     // One refresh at a time. A slow round (CLI probes, network timeouts,
     // offline) can outlast the 30s timer; without this they'd pile up.
-    private var refreshInFlight = false
+    // Published so the footer can show "Updating…" while a round runs.
+    @Published private(set) var refreshInFlight = false
 
     func refresh(userInitiated: Bool = false) {
         if demoActive || refreshInFlight { return }
